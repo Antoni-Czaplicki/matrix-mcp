@@ -229,6 +229,110 @@ func TestPurgeExcludedRoomWithoutMessages(t *testing.T) {
 	}
 }
 
+// connectTestTools serves app's MCP tools in memory and returns a client session
+// and a helper that calls a tool and checks whether it reported an error.
+func connectTestTools(ctx context.Context, t *testing.T, app *App) (*mcp.ClientSession, func(string, map[string]any, bool) string) {
+	t.Helper()
+	server := mcp.NewServer(&mcp.Implementation{Name: "matrix-mcp-test", Version: "test"}, nil)
+	registerTools(server, app)
+	st, ct := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = serverSession.Close() })
+	client := mcp.NewClient(&mcp.Implementation{Name: "matrix-mcp-test-client", Version: "test"}, nil)
+	session, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session, func(name string, args map[string]any, wantErr bool) string {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.IsError != wantErr {
+			t.Fatalf("%s error = %v, want %v, content: %v", name, res.IsError, wantErr, res.Content)
+		}
+		return res.Content[0].(*mcp.TextContent).Text
+	}
+}
+
+// TestEventRoomCheck covers the room check for fetched events without exclusions:
+// a foreign room_id is rejected and a missing one is accepted.
+func TestEventRoomCheck(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	cli, err := mautrix.NewClient("https://example.test", "@me:example.test", "synthetic-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.StateStore = mautrix.NewMemoryStateStore()
+	message := func(roomID, eventID, body string) string {
+		return `{"type":"m.room.message","room_id":"` + roomID + `","event_id":"` + eventID + `","sender":"@alice:example.test",
+			"origin_server_ts":1,"content":{"msgtype":"m.text","body":"` + body + `"}}`
+	}
+	cli.Client.Transport = roomPolicyTransport(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch strings.TrimPrefix(req.URL.Path, "/_matrix/client/v3/") {
+		case "rooms/!allowed:example.test/state":
+			body = `[{"type":"m.room.member","state_key":"@me:example.test","content":{"membership":"join"}}]`
+		case "rooms/!allowed:example.test/event/$foreign":
+			body = message("!other:example.test", "$foreign", "foreign text")
+		case "rooms/!allowed:example.test/event/$noroom":
+			body = message("", "$noroom", "no room text")
+		case "rooms/!allowed:example.test/context/$foreign":
+			body = `{"event":` + message("!other:example.test", "$foreign", "foreign context") + `}`
+		case "rooms/!allowed:example.test/context/$noroom":
+			body = `{"event":` + message("", "$noroom", "roomless context") + `}`
+		default:
+			t.Errorf("unexpected Matrix call: %s %s", req.Method, req.URL)
+			return nil, fmt.Errorf("unexpected Matrix request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": {"application/json"}}}, nil
+	})
+	app := &App{store: testStore(t), cli: cli, log: zerolog.Nop(), waiters: map[int]*waiter{}}
+	app.rooms = NewRoomCache(app)
+	app.ready.Store(true)
+	_, call := connectTestTools(ctx, t, app)
+
+	if got := call("get_message_context", map[string]any{"room": allowedRoom, "message_id": "$foreign"}, true); !strings.Contains(got, errEventRoomMismatch.Error()) {
+		t.Fatalf("get_message_context with a foreign event: %s", got)
+	}
+	if got := call("download_media", map[string]any{"room": allowedRoom, "message_id": "$foreign"}, true); !strings.Contains(got, errEventRoomMismatch.Error()) {
+		t.Fatalf("download_media with a foreign event: %s", got)
+	}
+	if got := call("get_message_context", map[string]any{"room": allowedRoom, "message_id": "$noroom"}, false); !strings.Contains(got, "roomless context") {
+		t.Fatalf("get_message_context without room_id: %s", got)
+	}
+	// A text message has no attachment, so the room check must pass and the media check fail.
+	if got := call("download_media", map[string]any{"room": allowedRoom, "message_id": "$noroom"}, true); strings.Contains(got, errEventRoomMismatch.Error()) {
+		t.Fatalf("download_media rejected an event without room_id: %s", got)
+	}
+}
+
+func TestBridgeNamespaces(t *testing.T) {
+	app := &App{cfg: Config{ExcludedRoomIDs: roomExclusions{excludedRoom: {}}}}
+	for _, user := range []id.UserID{"@meta_1:example.test", "@facebook_1:example.test", "@_discord_1:example.test", "@Telegram_1:example.test", "@irc_nick:example.test"} {
+		if err := app.checkInvitees([]id.UserID{user}); err == nil {
+			t.Errorf("bridge user %s was allowed", user)
+		}
+	}
+	for _, alias := range []id.RoomAlias{"#_discord_1_2:example.test", "#meta_1:example.test", "#irc_#chan:example.test"} {
+		if err := app.checkRoomAlias(alias); err == nil {
+			t.Errorf("bridge alias %s was allowed", alias)
+		}
+	}
+	if err := app.checkInvitees([]id.UserID{"@bob:example.test", "@metadata:example.test"}); err != nil {
+		t.Errorf("ordinary users were blocked: %v", err)
+	}
+	if err := app.checkRoomAlias("#general:example.test"); err != nil {
+		t.Errorf("ordinary alias was blocked: %v", err)
+	}
+}
+
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -293,8 +397,11 @@ func TestRoomExclusionsMCP(t *testing.T) {
 		case path == "rooms/!ghosts:example.test/state":
 			// A group chat with a bridge ghost but no bridge bot or portal state.
 			body = `[{"type":"m.room.name","state_key":"","content":{"name":"Ghost group"}},
+				{"type":"m.room.canonical_alias","state_key":"","content":{"alias":"#whatsapp_group:example.test"}},
 				{"type":"m.room.member","state_key":"@me:example.test","content":{"membership":"join"}},
 				{"type":"m.room.member","state_key":"@whatsapp_123:example.test","content":{"membership":"join"}}]`
+		case path == "rooms/!ghosts:example.test/joined_members" || path == "rooms/!allowed:example.test/joined_members":
+			body = `{"joined":{}}`
 		case req.Method == http.MethodPut && strings.HasPrefix(path, "rooms/!ghosts:example.test/send/m.room.message/"):
 			writes.Add(1)
 			body = `{"event_id":"$ghost-sent"}`
@@ -338,36 +445,15 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	app := &App{cfg: Config{ExcludedRoomIDs: s.exclusions, BackfillPerRoom: 1, BridgeCommandPrefixes: []string{"/bridge"}}, store: s, cli: cli, log: zerolog.New(logs), waiters: map[int]*waiter{}}
 	app.rooms = NewRoomCache(app)
 	app.rooms.LoadAll(ctx)
-	if got := logs.String(); !strings.Contains(got, "!upgraded:example.test") || !strings.Contains(got, "EXCLUDED_ROOM_IDS") {
-		t.Fatalf("missing warning for a room upgraded from an excluded room: %s", got)
+	if _, err := app.rooms.load(ctx, "!upgraded:example.test", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.String(); strings.Count(got, "!upgraded:example.test") != 1 || !strings.Contains(got, "EXCLUDED_ROOM_IDS") {
+		t.Fatalf("want one warning for a room upgraded from an excluded room: %s", got)
 	}
 	app.rooms.AddInvite(excludedRoom)
 	app.ready.Store(true)
-	server := mcp.NewServer(&mcp.Implementation{Name: "matrix-mcp-test", Version: "test"}, nil)
-	registerTools(server, app)
-	st, ct := mcp.NewInMemoryTransports()
-	serverSession, err := server.Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = serverSession.Close() })
-	client := mcp.NewClient(&mcp.Implementation{Name: "matrix-mcp-test-client", Version: "test"}, nil)
-	session, err := client.Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = session.Close() })
-	call := func(name string, args map[string]any, wantErr bool) string {
-		t.Helper()
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if res.IsError != wantErr {
-			t.Fatalf("%s error = %v, want %v, content: %v", name, res.IsError, wantErr, res.Content)
-		}
-		return res.Content[0].(*mcp.TextContent).Text
-	}
+	session, call := connectTestTools(ctx, t, app)
 
 	for _, ref := range []string{excludedRoom.String(), "#private:example.test", "Private chat"} {
 		for _, action := range []string{"get_room", "read_messages", "join_room", "leave_room", "backfill_room", "wait_for_messages"} {
@@ -391,9 +477,18 @@ func TestRoomExclusionsMCP(t *testing.T) {
 		t.Fatalf("get_message_context: %s", got)
 	}
 	// Bridge-namespace aliases are rejected before any directory lookup or join.
-	for _, alias := range []string{"#telegram_123:example.test", "#irc_#chan:example.test", "#WhatsApp_456:example.test"} {
+	for _, alias := range []string{"#telegram_123:example.test", "#irc_#chan:example.test", "#WhatsApp_456:example.test", "#_discord_1_2:example.test"} {
 		call("join_room", map[string]any{"room": alias}, true)
-		call("get_room", map[string]any{"room": alias}, true)
+		if got := call("get_room", map[string]any{"room": alias}, true); !strings.Contains(got, "pass the room ID") {
+			t.Fatalf("get_room %s: %s", alias, got)
+		}
+	}
+	// A joined room's bridge alias resolves from the cache; other aliases still use the directory.
+	if got := call("get_room", map[string]any{"room": "#whatsapp_group:example.test"}, false); !strings.Contains(got, "!ghosts:example.test") {
+		t.Fatalf("get_room by a joined room's alias: %s", got)
+	}
+	if got := call("get_room", map[string]any{"room": "#allowed:example.test"}, false); !strings.Contains(got, allowedRoom.String()) {
+		t.Fatalf("get_room by a plain alias: %s", got)
 	}
 	for _, name := range []string{"matrix_api", "decrypt_events", "bridge_command"} {
 		if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name}); err == nil {

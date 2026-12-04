@@ -46,6 +46,8 @@ type RoomCache struct {
 	loading    map[id.RoomID]bool // rooms joined while running that are being loaded
 	loadSem    chan struct{}
 	act        map[id.RoomID]*activity
+	// upgradeWarned holds rooms already warned about an excluded predecessor.
+	upgradeWarned map[id.RoomID]bool
 	// reloading holds rooms with a queued or running background reload.
 	reloading map[id.RoomID]bool
 	dirtyGen  map[id.RoomID]uint64
@@ -188,7 +190,7 @@ func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers b
 	}
 	info := rc.roomInfo(roomID, state)
 	if create := state[event.StateCreate][""]; create != nil {
-		if c, ok := create.Content.Parsed.(*event.CreateEventContent); ok && rc.exclusions.contains(c.GetPredecessor().RoomID) {
+		if c, ok := create.Content.Parsed.(*event.CreateEventContent); ok && rc.exclusions.contains(c.GetPredecessor().RoomID) && rc.markUpgradeWarned(roomID) {
 			// The policy only covers listed IDs; a replacement room must be added explicitly.
 			rc.app.log.Warn().Stringer("room_id", roomID).Stringer("predecessor", c.GetPredecessor().RoomID).
 				Msg("room upgraded from an excluded room is not excluded; add its ID to EXCLUDED_ROOM_IDS")
@@ -239,6 +241,20 @@ func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers b
 		rc.startReloadWorker(ctx, roomID)
 	}
 	return &cp, nil
+}
+
+// markUpgradeWarned reports whether this is the first warning for roomID.
+func (rc *RoomCache) markUpgradeWarned(roomID id.RoomID) bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.upgradeWarned[roomID] {
+		return false
+	}
+	if rc.upgradeWarned == nil {
+		rc.upgradeWarned = map[id.RoomID]bool{}
+	}
+	rc.upgradeWarned[roomID] = true
+	return true
 }
 
 func (rc *RoomCache) roomInfo(roomID id.RoomID, state mautrix.RoomStateMap) *RoomInfo {
@@ -717,6 +733,12 @@ func (app *App) resolveRoomTarget(ctx context.Context, ref string) (roomTarget, 
 	}
 	if strings.HasPrefix(ref, "#") {
 		if err := app.checkRoomAlias(id.RoomAlias(ref)); err != nil {
+			// A joined room's own alias doesn't need a lookup that could create a portal.
+			for _, r := range app.rooms.List() {
+				if r.Alias == ref {
+					return roomTarget{id: r.ID}, app.cfg.ExcludedRoomIDs.check(r.ID)
+				}
+			}
 			return roomTarget{}, err
 		}
 		resp, err := app.cli.ResolveAlias(ctx, id.RoomAlias(ref))

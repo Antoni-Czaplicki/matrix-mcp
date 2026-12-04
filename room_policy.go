@@ -20,14 +20,16 @@ var errBridgeCommandPolicy = errors.New("sending bridge command prefixes is disa
 var errRawEventPolicy = errors.New("caller-supplied raw events are disabled when room exclusions are configured")
 var errBridgeManagementPolicy = errors.New("sending messages to bridge management rooms is disabled when room exclusions are configured")
 var errBridgeInvitePolicy = errors.New("inviting bridge bots or bridged users is disabled when room exclusions are configured")
-var errBridgeAliasPolicy = errors.New("bridge room aliases are disabled when room exclusions are configured")
+var errBridgeAliasPolicy = errors.New("bridge room aliases are disabled when room exclusions are configured; pass the room ID instead")
 var errEventRoomMismatch = errors.New("event belongs to a different room")
 
-// bridgeNamespaces are user and alias localpart prefixes that bridges claim. Using
-// one can make a bridge create a new portal room with an ID that isn't excluded.
-var bridgeNamespaces = append(append([]string{}, knownNetworks...), "irc")
+// bridgeNamespaces are user and alias localpart prefixes that bridges claim by
+// default, after leading underscores (matrix-appservice-discord uses _discord_).
+// Using one can make a bridge create a new portal room with an ID that isn't excluded.
+var bridgeNamespaces = append(append([]string{}, knownNetworks...), "irc", "meta", "facebook")
 
 func inBridgeNamespace(localpart string) bool {
+	localpart = strings.TrimLeft(strings.ToLower(localpart), "_")
 	for _, network := range bridgeNamespaces {
 		if strings.HasPrefix(localpart, network+"_") {
 			return true
@@ -43,7 +45,7 @@ func (app *App) checkRoomAlias(alias id.RoomAlias) error {
 		return nil
 	}
 	localpart, _, _ := strings.Cut(strings.TrimPrefix(alias.String(), "#"), ":")
-	if inBridgeNamespace(strings.ToLower(localpart)) {
+	if inBridgeNamespace(localpart) {
 		return errBridgeAliasPolicy
 	}
 	return nil
@@ -181,7 +183,7 @@ func (app *App) checkInvitees(users []id.UserID) error {
 	}
 	for _, user := range users {
 		localpart, _, _ := user.Parse()
-		if inBridgeNamespace(strings.ToLower(localpart)) || app.isBridgeBot(user) {
+		if inBridgeNamespace(localpart) || app.isBridgeBot(user) {
 			return errBridgeInvitePolicy
 		}
 	}
