@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,7 +12,6 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/dbutil"
-	_ "go.mau.fi/util/dbutil/litestream"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/crypto/backup"
 	"maunium.net/go/mautrix/crypto/cryptohelper"
@@ -52,7 +49,7 @@ type waiter struct {
 	ch   chan *event.Event
 }
 
-func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (_ *App, err error) {
+func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -61,22 +58,24 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (_ *App, err er
 	if err != nil {
 		return nil, fmt.Errorf("invalid MATRIX_USER_ID: %w", err)
 	}
+	tokenMode := cfg.AccessToken != ""
+	// In token mode, verify the session before creating matrix-mcp.db, so a
+	// rejected token or unreachable homeserver leaves no database behind.
+	// Later steps such as password login or key upload can still fail after
+	// the database exists.
 	cli, err := newMatrixClient(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 	cli.Log = log.With().Str("component", "matrix").Logger()
-	tokenMode := cfg.AccessToken != ""
-	dbPath := filepath.Join(cfg.DataDir, "matrix-mcp.db")
-	_, statErr := os.Stat(dbPath)
-	freshDB := errors.Is(statErr, os.ErrNotExist)
-	dbURI := (&url.URL{Path: filepath.ToSlash(dbPath)}).EscapedPath()
-	db, err := dbutil.NewWithDialect(fmt.Sprintf("file:%s?_txlock=immediate", dbURI), "sqlite3-fk-wal")
+	// An empty database is fresh even if an earlier start created the file.
+	db, freshDB, err := openDatabase(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
+	started := false
 	defer func() {
-		if err != nil {
+		if !started {
 			_ = db.Close()
 		}
 	}()
@@ -132,6 +131,7 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (_ *App, err er
 	}
 	syncer.OnSync(app.onSync)
 	syncer.OnEvent(app.onEvent)
+	started = true
 	return app, nil
 }
 

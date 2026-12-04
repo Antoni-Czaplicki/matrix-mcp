@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -245,5 +247,82 @@ func TestMatrixTokenIdentityValidation(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantError, err)
 			}
 		})
+	}
+}
+
+// newFakeHomeserver serves the requests NewApp makes in token mode for one
+// Matrix device. Setting whoamiDown makes session verification fail.
+func newFakeHomeserver(t *testing.T, user id.UserID, device id.DeviceID) (server *httptest.Server, whoamiDown *atomic.Bool) {
+	t.Helper()
+	whoamiDown = &atomic.Bool{}
+	var mu sync.Mutex
+	var keys *mautrix.DeviceKeys
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/_matrix/client/v3/account/whoami":
+			if whoamiDown.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"errcode":"M_UNKNOWN"}`)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(mautrix.RespWhoami{UserID: user, DeviceID: device})
+		case r.Method == http.MethodPost && r.URL.Path == "/_matrix/client/v3/keys/query":
+			resp := mautrix.RespQueryKeys{DeviceKeys: map[id.UserID]map[id.DeviceID]mautrix.DeviceKeys{}}
+			if keys != nil {
+				resp.DeviceKeys[user] = map[id.DeviceID]mautrix.DeviceKeys{device: *keys}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case r.Method == http.MethodPost && r.URL.Path == "/_matrix/client/v3/keys/upload":
+			var upload mautrix.ReqUploadKeys
+			if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if upload.DeviceKeys != nil {
+				keys = upload.DeviceKeys
+			}
+			_, _ = io.WriteString(w, `{"one_time_key_counts":{"signed_curve25519":50}}`)
+		default:
+			t.Errorf("unexpected Matrix request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, whoamiDown
+}
+
+func TestFailedStartDoesNotCreateDatabase(t *testing.T) {
+	const user, device = "@bot:example.test", "MCPDEVICE"
+	server, whoamiDown := newFakeHomeserver(t, user, device)
+	cfg := Config{Homeserver: server.URL, UserID: user, PickleKey: "test-pickle", DataDir: t.TempDir(), AccessToken: "test-session"}
+	dbPath := filepath.Join(cfg.DataDir, "matrix-mcp.db")
+
+	whoamiDown.Store(true)
+	if app, err := NewApp(t.Context(), cfg, zerolog.Nop()); err == nil {
+		app.Close()
+		t.Fatal("application started without a verified Matrix session")
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed start left a database behind: %v", err)
+	}
+
+	// An empty database from an older build still counts as fresh, so the
+	// store is bound to the token's device before crypto initialization.
+	db, _, err := openDatabase(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	whoamiDown.Store(false)
+	app, err := NewApp(t.Context(), cfg, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	if got, err := app.store.GetKV(t.Context(), "matrix_device_id"); err != nil || got != device {
+		t.Fatalf("store bound to device %q, %v", got, err)
 	}
 }
