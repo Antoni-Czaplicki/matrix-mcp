@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/dbutil"
-	_ "go.mau.fi/util/dbutil/litestream"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/crypto/backup"
 	"maunium.net/go/mautrix/crypto/cryptohelper"
@@ -52,7 +50,7 @@ type waiter struct {
 	ch   chan *event.Event
 }
 
-func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (_ *App, err error) {
+func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -61,25 +59,25 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (_ *App, err er
 	if err != nil {
 		return nil, fmt.Errorf("invalid MATRIX_USER_ID: %w", err)
 	}
+	tokenMode := cfg.AccessToken != ""
+	dbPath := filepath.Join(cfg.DataDir, "matrix-mcp.db")
+	_, statErr := os.Stat(dbPath)
+	freshDB := errors.Is(statErr, os.ErrNotExist)
+	db, err := openDatabase(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	started := false
+	defer func() {
+		if !started {
+			_ = db.Close()
+		}
+	}()
 	cli, err := newMatrixClient(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 	cli.Log = log.With().Str("component", "matrix").Logger()
-	tokenMode := cfg.AccessToken != ""
-	dbPath := filepath.Join(cfg.DataDir, "matrix-mcp.db")
-	_, statErr := os.Stat(dbPath)
-	freshDB := errors.Is(statErr, os.ErrNotExist)
-	dbURI := (&url.URL{Path: filepath.ToSlash(dbPath)}).EscapedPath()
-	db, err := dbutil.NewWithDialect(fmt.Sprintf("file:%s?_txlock=immediate", dbURI), "sqlite3-fk-wal")
-	if err != nil {
-		return nil, fmt.Errorf("open database: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			_ = db.Close()
-		}
-	}()
 	store := &Store{db: db}
 	if err = store.Init(ctx); err != nil {
 		return nil, fmt.Errorf("init store: %w", err)
@@ -132,6 +130,7 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (_ *App, err er
 	}
 	syncer.OnSync(app.onSync)
 	syncer.OnEvent(app.onEvent)
+	started = true
 	return app, nil
 }
 

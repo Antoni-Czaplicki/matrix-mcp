@@ -42,7 +42,9 @@ The server needs a Matrix account, ideally on the same network as the homeserver
 | `MATRIX_PASSWORD` | one of these | Logs into the Matrix account and reuses the device from the crypto store on subsequent starts |
 | `MATRIX_ACCESS_TOKEN` | one of these | Access token for a dedicated Matrix device, for example a [MAS compatibility token](https://element-hq.github.io/matrix-authentication-service/reference/cli/manage.html#manage-issue-compatibility-token) |
 | `MATRIX_RECOVERY_KEY` | | Recovery (SSSS) key. Verifies the device and imports the key backup so old messages decrypt |
-| `PICKLE_KEY` | yes | Encrypts the crypto store. Never change it, or the device has to be recreated |
+| `PICKLE_KEY` | yes | Protects Matrix crypto objects. Keep the same value to preserve the device |
+| `DATABASE_ENCRYPTION` | | Set to `required` to make startup fail when `DATABASE_KEY` is missing |
+| `DATABASE_KEY` | for encrypted storage | Independent 32-byte random key encoded as 64 hex characters. Setting it enables SQLCipher |
 | `MCP_BEARER_TOKEN` | yes | Static client token, at least 32 characters |
 | `PUBLIC_URL` | for OAuth | Public base URL, e.g. `https://matrix-mcp.example.com`. Enables OAuth for custom connectors in password mode |
 | `TZ` | | Time zone for date filters without an explicit offset, e.g. `Europe/Warsaw` |
@@ -64,6 +66,56 @@ Put it behind HTTPS. Keep the `/data` volume: it holds the device keys, the cryp
 Set `MATRIX_ACCESS_TOKEN` instead of `MATRIX_PASSWORD`. The server checks that the token belongs to `MATRIX_USER_ID` and reads its device ID from Matrix. Use a new device dedicated to this MCP instance with no published keys, or a token for the same device already stored in `DATA_DIR/matrix-mcp.db`. Keep the data directory for later starts, and use a fresh data directory for a different account or device. A replacement token must belong to the same account and device. `DEVICE_NAME` only applies when the server logs in with a password.
 
 Use a long-lived token or replace it before expiry and restart the MCP server. Leave `PUBLIC_URL` unset and use the separate `MCP_BEARER_TOKEN` to connect clients. The built-in OAuth consent screen uses Matrix password login.
+
+### Encrypted storage
+
+The Docker image supports SQLCipher with FTS5. For a fresh encrypted database, set `DATABASE_ENCRYPTION=required` and supply a stable `DATABASE_KEY` generated once with `openssl rand -hex 32`. Store both keys in your secret manager. SQLCipher encrypts `matrix-mcp.db` and its WAL, including device state, decrypted messages, the search index and room previews. Use the same keys after restart. A source build with bundled SQLite supports plaintext storage and rejects encryption settings.
+
+#### Migrating an existing plaintext database
+
+Stop matrix-mcp and keep its existing data directory for rollback. Use a protected, empty working directory and SQLite and SQLCipher CLIs with FTS5 enabled. The export puts the encrypted database in a separate directory. Keep `PICKLE_KEY` and the Matrix login settings from the source installation.
+
+In the working directory, with `DATABASE_KEY` loaded from your secret manager, run the following in a fresh shell. Replace `/path/to/data` with the original data directory.
+
+```sh
+set -eu
+umask 077
+case "${DATABASE_KEY:-}" in
+  ''|*[!0-9A-Fa-f]*) exit 1 ;;
+esac
+test "${#DATABASE_KEY}" -eq 64
+
+mkdir encrypted
+sqlite3 -batch -bail -readonly /path/to/data/matrix-mcp.db '.backup source.db'
+user_version=$(sqlite3 -batch -bail -readonly source.db 'PRAGMA user_version;')
+
+sqlcipher -batch -bail source.db <<SQL
+ATTACH DATABASE 'encrypted/matrix-mcp.db' AS encrypted KEY "x'$DATABASE_KEY'";
+SELECT sqlcipher_export('encrypted');
+PRAGMA encrypted.user_version = $user_version;
+DETACH DATABASE encrypted;
+SQL
+```
+
+Compare the two sets of results below before switching `DATA_DIR`. The integrity checks should say `ok`, and the database version, saved device ID and row counts should match. SQLCipher may print an additional `ok` when it accepts the key. Use a familiar search term to verify the migrated FTS index.
+
+```sh
+checks="PRAGMA integrity_check;
+PRAGMA user_version;
+SELECT device_id FROM crypto_account;
+SELECT count(*) FROM crypto_megolm_inbound_session;
+SELECT count(*) FROM mcp_messages;
+SELECT count(*) FROM mcp_messages_fts;"
+
+sqlite3 -batch -bail -readonly source.db "$checks"
+sqlcipher -batch -bail encrypted/matrix-mcp.db <<SQL
+PRAGMA key = "x'$DATABASE_KEY'";
+$checks
+SELECT count(*) FROM mcp_messages_fts WHERE mcp_messages_fts MATCH 'searchterm';
+SQL
+```
+
+Point `DATA_DIR` at the encrypted directory, ensure the service user can read and write it, set `DATABASE_ENCRYPTION=required`, and restart. Confirm the device ID and a search result through MCP. For rollback, stop the service and restore the old directory and database settings. The original database, its sidecars, `source.db` and other plaintext backups each retain their existing sensitivity and need their own retention or disposal.
 
 ## Connecting clients
 
@@ -93,6 +145,8 @@ Only the account the server runs as can sign in. The password is checked by logg
 ```sh
 CGO_ENABLED=1 go build -tags "goolm sqlite_fts5" .
 CGO_ENABLED=1 go test -tags "goolm sqlite_fts5" ./...
+# Exercise encrypted FTS5 with the same SQLCipher library as the runtime image.
+docker build --target test .
 ```
 
 The `goolm` tag selects the pure-Go Olm implementation; `sqlite_fts5` enables full-text search.

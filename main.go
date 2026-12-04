@@ -27,6 +27,8 @@ type Config struct {
 	AccessToken     string
 	RecoveryKey     string
 	PickleKey       string
+	DBEncryption    string
+	DBKey           string
 	BearerToken     string
 	DataDir         string
 	ListenAddr      string
@@ -44,17 +46,19 @@ func env(key, def string) string {
 
 func loadConfig() (Config, error) {
 	cfg := Config{
-		Homeserver:  env("MATRIX_HOMESERVER", "http://matrix-synapse:8008"),
-		UserID:      env("MATRIX_USER_ID", ""),
-		Password:    os.Getenv("MATRIX_PASSWORD"),
-		AccessToken: env("MATRIX_ACCESS_TOKEN", ""),
-		RecoveryKey: strings.TrimSpace(os.Getenv("MATRIX_RECOVERY_KEY")),
-		PickleKey:   os.Getenv("PICKLE_KEY"),
-		BearerToken: os.Getenv("MCP_BEARER_TOKEN"),
-		DataDir:     env("DATA_DIR", "/data"),
-		ListenAddr:  env("LISTEN_ADDR", ":8080"),
-		DeviceName:  env("DEVICE_NAME", "Matrix MCP"),
-		PublicURL:   strings.TrimRight(env("PUBLIC_URL", ""), "/"),
+		Homeserver:   env("MATRIX_HOMESERVER", "http://matrix-synapse:8008"),
+		UserID:       env("MATRIX_USER_ID", ""),
+		Password:     os.Getenv("MATRIX_PASSWORD"),
+		AccessToken:  env("MATRIX_ACCESS_TOKEN", ""),
+		RecoveryKey:  strings.TrimSpace(os.Getenv("MATRIX_RECOVERY_KEY")),
+		PickleKey:    os.Getenv("PICKLE_KEY"),
+		DBEncryption: env("DATABASE_ENCRYPTION", ""),
+		DBKey:        os.Getenv("DATABASE_KEY"),
+		BearerToken:  os.Getenv("MCP_BEARER_TOKEN"),
+		DataDir:      env("DATA_DIR", "/data"),
+		ListenAddr:   env("LISTEN_ADDR", ":8080"),
+		DeviceName:   env("DEVICE_NAME", "Matrix MCP"),
+		PublicURL:    strings.TrimRight(env("PUBLIC_URL", ""), "/"),
 	}
 	cfg.BackfillPerRoom, _ = strconv.Atoi(env("BACKFILL_PER_ROOM", "200"))
 	var missing []string
