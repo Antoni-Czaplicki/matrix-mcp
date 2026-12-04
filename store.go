@@ -166,14 +166,18 @@ func (s *Store) RenameSender(ctx context.Context, roomID, sender, name string) e
 	})
 }
 
-// SenderName is the indexed name of a sender in a room.
+// SenderName is the indexed name of a sender in a room. Mixed is true when the
+// sender's messages in that room carry more than one name, so Name alone does
+// not describe all of them.
 type SenderName struct {
 	RoomID, Sender, Name string
+	Mixed                bool
 }
 
-// SenderNames lists the distinct indexed sender names per room.
+// SenderNames lists each sender per room once, with its indexed name.
 func (s *Store) SenderNames(ctx context.Context) ([]SenderName, error) {
-	rows, err := s.db.Query(ctx, `SELECT DISTINCT room_id, sender, sender_name FROM mcp_messages`)
+	rows, err := s.db.Query(ctx, `SELECT room_id, sender, MIN(sender_name), COUNT(DISTINCT sender_name) > 1
+		FROM mcp_messages GROUP BY room_id, sender`)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +185,7 @@ func (s *Store) SenderNames(ctx context.Context) ([]SenderName, error) {
 	var out []SenderName
 	for rows.Next() {
 		var n SenderName
-		if err := rows.Scan(&n.RoomID, &n.Sender, &n.Name); err != nil {
+		if err := rows.Scan(&n.RoomID, &n.Sender, &n.Name, &n.Mixed); err != nil {
 			return nil, err
 		}
 		out = append(out, n)

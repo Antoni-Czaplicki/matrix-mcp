@@ -75,7 +75,7 @@ func (app *App) syncSenderNames(ctx context.Context) {
 			return
 		}
 		name := app.memberName(ctx, id.RoomID(n.RoomID), id.UserID(n.Sender))
-		if name == "" || name == n.Name {
+		if name == "" || (name == n.Name && !n.Mixed) {
 			continue
 		}
 		if err := app.store.RenameSender(ctx, n.RoomID, n.Sender, name); err != nil {

@@ -210,8 +210,10 @@ func (app *App) onSync(ctx context.Context, resp *mautrix.RespSync, since string
 			app.rooms.SetUnread(ctx, roomID, room.UnreadNotifications.NotificationCount, room.UnreadNotifications.HighlightCount)
 		}
 		for _, evt := range room.State.Events {
-			_ = evt
-			app.rooms.MarkDirty(roomID)
+			if stateAffectsRoomInfo(evt.Type) {
+				app.rooms.MarkDirty(ctx, roomID)
+				break
+			}
 		}
 	}
 	for roomID := range resp.Rooms.Leave {
@@ -226,6 +228,8 @@ func (app *App) onSync(ctx context.Context, resp *mautrix.RespSync, since string
 			app.rooms.LoadAll(context.WithoutCancel(ctx))
 			app.ready.Store(true)
 			app.log.Info().Int("rooms", app.rooms.Count()).Msg("ready")
+			// Rooms that changed while LoadAll ran were only marked, not reloaded.
+			app.rooms.ReloadDirty(ctx)
 			go func() {
 				ctx := context.WithoutCancel(ctx)
 				app.syncSenderNames(ctx)
@@ -244,6 +248,12 @@ func (app *App) onMemberChange(ctx context.Context, evt *event.Event) {
 	content, ok := evt.Content.Parsed.(*event.MemberEventContent)
 	if !ok || content.Membership != event.MembershipJoin || content.Displayname == "" {
 		return
+	}
+	if prev := evt.Unsigned.PrevContent; prev != nil {
+		_ = prev.ParseRaw(evt.Type)
+		if p, ok := prev.Parsed.(*event.MemberEventContent); ok && p.Displayname == content.Displayname {
+			return // avatar or membership change only
+		}
 	}
 	if err := app.store.RenameSender(ctx, evt.RoomID.String(), *evt.StateKey, content.Displayname); err != nil {
 		app.log.Warn().Err(err).Stringer("room_id", evt.RoomID).Msg("failed to update sender name")
@@ -271,8 +281,11 @@ func (app *App) onEvent(ctx context.Context, evt *event.Event) {
 		return
 	}
 	if evt.Type.Class == event.StateEventType || evt.StateKey != nil {
-		app.rooms.MarkDirty(evt.RoomID)
-		if evt.Type == event.StateMember && evt.StateKey != nil {
+		if stateAffectsRoomInfo(evt.Type) {
+			app.rooms.MarkDirty(ctx, evt.RoomID)
+		}
+		// Before ready, syncSenderNames reconciles the index once after LoadAll.
+		if evt.Type == event.StateMember && evt.StateKey != nil && app.ready.Load() {
 			app.onMemberChange(ctx, evt)
 		}
 		return
@@ -378,7 +391,7 @@ func (app *App) backfillAll(ctx context.Context) {
 	if app.cfg.BackfillPerRoom <= 0 {
 		return
 	}
-	for _, room := range app.rooms.List(ctx) {
+	for _, room := range app.rooms.List() {
 		if ctx.Err() != nil {
 			return
 		}

@@ -254,7 +254,7 @@ func registerTools(s *mcp.Server, app *App) {
 			q := strings.ToLower(in.Query)
 			var out []*RoomInfo
 			skipped, total := 0, 0
-			for _, r := range app.rooms.List(ctx) {
+			for _, r := range app.rooms.List() {
 				if q != "" && !strings.Contains(strings.ToLower(r.Name), q) {
 					continue
 				}
@@ -787,7 +787,7 @@ func registerTools(s *mcp.Server, app *App) {
 				}
 				done = append(done, "-"+t)
 			}
-			app.rooms.MarkDirty(room.ID)
+			app.rooms.MarkDirty(ctx, room.ID)
 			return map[string]any{"updated": done}, nil
 		})
 
@@ -795,7 +795,7 @@ func registerTools(s *mcp.Server, app *App) {
 		func(ctx context.Context, in BridgeCommandIn) (any, error) {
 			network := strings.ToLower(strings.TrimSpace(in.Network))
 			var mgmt *RoomInfo
-			for _, r := range app.rooms.List(ctx) {
+			for _, r := range app.rooms.List() {
 				if r.Kind == "bridge_bot" && r.Network == network {
 					mgmt = r
 					break
