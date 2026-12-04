@@ -90,7 +90,7 @@ fi
 
 mkdir encrypted
 sqlite3 -batch -bail -readonly /path/to/data/matrix-mcp.db '.backup source.db'
-user_version=$(sqlite3 -batch -bail -readonly source.db 'PRAGMA user_version;')
+user_version=$(sqlite3 -batch -bail source.db 'PRAGMA user_version;')
 
 printf '%s\n' \
   'PRAGMA cipher_default_compatibility = 4;' \
@@ -112,7 +112,7 @@ SELECT count(*) FROM crypto_megolm_inbound_session;
 SELECT count(*) FROM mcp_messages;
 SELECT count(*) FROM mcp_messages_fts;"
 
-sqlite3 -batch -bail -readonly source.db "$checks"
+sqlite3 -batch -bail source.db "$checks"
 printf '%s\n' \
   "PRAGMA key = \"x'$DATABASE_KEY'\";" \
   'PRAGMA cipher_compatibility = 4;' \
@@ -121,7 +121,7 @@ printf '%s\n' \
   sqlcipher -init /dev/null -batch -bail encrypted/matrix-mcp.db
 ```
 
-Point `DATA_DIR` at the encrypted directory and give the service user ownership of it. In the Docker image that is UID 10001, for example `chown -R 10001:10001 encrypted`. Set `DATABASE_KEY` and `DATABASE_ENCRYPTION=required` in the service environment, keep the previous `PICKLE_KEY` and Matrix login settings, and restart. Confirm the device ID and a search result through MCP. For rollback, stop the service and restore the old directory and database settings. The original database, its sidecars, `source.db` and other plaintext backups each retain their existing sensitivity and need their own retention or disposal. The read-only steps also create `-wal` and `-shm` files next to the original database and `source.db`. They are harmless and can be deleted with the files they belong to.
+Point `DATA_DIR` at the encrypted directory and give the service user ownership of it. In the Docker image that is UID 10001, for example `chown -R 10001:10001 encrypted`. Set `DATABASE_KEY` and `DATABASE_ENCRYPTION=required` in the service environment, keep the previous `PICKLE_KEY` and Matrix login settings, and restart. Confirm the device ID and a search result through MCP. For rollback, stop the service and restore the old directory and database settings. The original database, its sidecars, `source.db` and other plaintext backups each retain their existing sensitivity and need their own retention or disposal. SQLite may create WAL sidecars when it reads the original database or opens the working copy. Keep each database and its sidecars together.
 
 ## Connecting clients
 
