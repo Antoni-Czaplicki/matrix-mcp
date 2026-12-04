@@ -139,7 +139,8 @@ func (rc *RoomCache) fetchState(ctx context.Context, roomID id.RoomID, seedMembe
 		}
 		if seedMembers {
 			rc.mu.RLock()
-			refreshExisting := !rc.app.ready.Load() && rc.dirtyGen[roomID] == startDirty
+			stale := rc.dirtyGen[roomID] != startDirty
+			refreshExisting := !rc.app.ready.Load() && !stale
 			rc.mu.RUnlock()
 			rc.app.senderMu.Lock()
 			for stateKey, evt := range state[event.StateMember] {
@@ -152,7 +153,7 @@ func (rc *RoomCache) fetchState(ctx context.Context, roomID id.RoomID, seedMembe
 				if !refreshExisting {
 					if existing, err := rc.app.cli.StateStore.TryGetMember(ctx, roomID, uid); err != nil {
 						continue
-					} else if existing != nil && existing.Membership == c.Membership {
+					} else if existing != nil && (stale || existing.Membership == c.Membership) {
 						continue
 					}
 				}

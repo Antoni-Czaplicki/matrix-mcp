@@ -389,6 +389,75 @@ func TestLoadUpdatesEncryptionStateWithoutClobberingMembers(t *testing.T) {
 	}
 }
 
+func TestStaleUncachedLoadPreservesSyncedLeave(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{}, 2)
+	var requests atomic.Int32
+	var gate chan struct{}
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idx := requests.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		if idx == 1 {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		membership := "join"
+		if idx > 1 {
+			membership = "leave"
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"type": "m.room.name", "state_key": "", "sender": "@me:x", "event_id": "$n", "room_id": "!r2:x", "content": map[string]any{"name": "Room"}},
+			{"type": "m.room.member", "state_key": "@bob:x", "sender": "@bob:x", "event_id": "$m", "room_id": "!r2:x", "content": map[string]any{"membership": membership, "displayname": "Bob"}},
+		})
+	}))
+	t.Cleanup(hs.Close)
+	var release func()
+	gate, release = newGate(t)
+
+	cli, err := mautrix.NewClient(hs.URL, "@me:x", "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateStore := mautrix.NewMemoryStateStore()
+	cli.StateStore = stateStore
+	app := &App{cli: cli, log: zerolog.Nop()}
+	app.ready.Store(true)
+	rc := &RoomCache{
+		app: app, rooms: map[id.RoomID]*RoomInfo{}, invites: map[id.RoomID]bool{}, loading: map[id.RoomID]bool{},
+		loadSem: make(chan struct{}, 4), act: map[id.RoomID]*activity{}, reloading: map[id.RoomID]bool{},
+		dirtyGen: map[id.RoomID]uint64{}, loadedGen: map[id.RoomID]uint64{}, leaveGen: map[id.RoomID]uint64{},
+	}
+	room := id.RoomID("!r2:x")
+	done := make(chan error, 1)
+	go func() {
+		_, err := rc.Get(ctx, room)
+		done <- err
+	}()
+	waitForSignal(t, started)
+	// While the uncached /state fetch (carrying join) is in flight, /sync records Bob leaving.
+	_ = stateStore.SetMember(ctx, room, "@bob:x", &event.MemberEventContent{Membership: event.MembershipLeave, Displayname: "Bob"})
+	rc.MarkDirty(ctx, room)
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Get")
+	}
+	waitForReloadIdle(t, rc)
+	if m, _ := stateStore.GetMember(ctx, room, "@bob:x"); m.Membership != event.MembershipLeave {
+		t.Fatalf("stale uncached Get overwrote synced leave: %+v", m)
+	}
+}
+
 func TestMarkDirtyBeforeReadyOnlyMarks(t *testing.T) {
 	srv := &stateServer{}
 	srv.name.Store("New name")
