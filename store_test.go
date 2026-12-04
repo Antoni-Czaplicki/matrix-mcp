@@ -105,6 +105,53 @@ func TestActivityRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRenameSender(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t)
+	msgs := []*Message{
+		{EventID: "$1", RoomID: "!a:x", Sender: "@wa_1:x", SenderName: "Nick (WA)", TS: 1, Kind: "text", Body: "hello"},
+		{EventID: "$2", RoomID: "!a:x", Sender: "@wa_1:x", SenderName: "Nick (WA)", TS: 2, Kind: "text", Body: "again"},
+		{EventID: "$3", RoomID: "!b:x", Sender: "@wa_1:x", SenderName: "Nick (WA)", TS: 3, Kind: "text", Body: "other room"},
+		{EventID: "$4", RoomID: "!b:x", Sender: "@wa_1:x", SenderName: "Older nick", TS: 4, Kind: "text", Body: "older"},
+	}
+	for _, m := range msgs {
+		if err := s.Index(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.UpdateBody(ctx, "$2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RenameSender(ctx, "!a:x", "@wa_1:x", "Žofie Nováková"); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.Search(ctx, SearchQuery{Sender: "Žofie", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 2 || hits[0].SenderName != "Žofie Nováková" {
+		t.Errorf("sender search after rename: %+v", hits)
+	}
+	if hits, _ := s.Search(ctx, SearchQuery{Text: "zofie", Limit: 10}); len(hits) != 2 {
+		t.Errorf("full-text match on the new name: %d hits, want 2", len(hits))
+	}
+	if hits, _ := s.Search(ctx, SearchQuery{Text: "nick", Limit: 10}); len(hits) != 2 {
+		t.Errorf("other room must keep its names (and edited-empty row updated): %+v", hits)
+	}
+
+	names, err := s.SenderNames(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]SenderName{}
+	for _, n := range names {
+		got[n.RoomID] = n
+	}
+	if len(names) != 2 || got["!a:x"].Name != "Žofie Nováková" || got["!a:x"].Mixed || !got["!b:x"].Mixed {
+		t.Errorf("one row per room and sender, Mixed when names differ: %+v", names)
+	}
+}
+
 func TestRebuildFTS(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)

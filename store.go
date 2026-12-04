@@ -28,6 +28,7 @@ func (s *Store) Init(ctx context.Context) error {
 			body TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS mcp_messages_room_ts ON mcp_messages (room_id, ts)`,
+		`CREATE INDEX IF NOT EXISTS mcp_messages_room_sender ON mcp_messages (room_id, sender)`,
 		`CREATE VIRTUAL TABLE IF NOT EXISTS mcp_messages_fts USING fts5(body, sender_name, event_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2')`,
 		`CREATE TABLE IF NOT EXISTS mcp_room_activity (
 			room_id TEXT PRIMARY KEY,
@@ -186,6 +187,53 @@ func (s *Store) UpdateBody(ctx context.Context, eventID, body string) error {
 		_, err = s.db.Exec(ctx, `UPDATE mcp_messages_fts SET body = $2 WHERE event_id = $1`, eventID, foldText(body))
 		return err
 	})
+}
+
+// RenameSender sets the indexed sender name of every message a user sent in a room,
+// so search by sender and search results follow display name changes.
+func (s *Store) RenameSender(ctx context.Context, roomID, sender, name string) error {
+	if roomID == "" || sender == "" || name == "" {
+		return nil
+	}
+	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
+		res, err := s.db.Exec(ctx, `UPDATE mcp_messages SET sender_name = $3 WHERE room_id = $1 AND sender = $2 AND sender_name != $3`, roomID, sender, name)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		_, err = s.db.Exec(ctx, `UPDATE mcp_messages_fts SET sender_name = $3
+			WHERE sender_name != $3 AND event_id IN (SELECT event_id FROM mcp_messages WHERE room_id = $1 AND sender = $2)`, roomID, sender, foldText(name))
+		return err
+	})
+}
+
+// SenderName is the indexed name of a sender in a room. Mixed is true when the
+// sender's messages in that room carry more than one name, so Name alone does
+// not describe all of them.
+type SenderName struct {
+	RoomID, Sender, Name string
+	Mixed                bool
+}
+
+// SenderNames lists each sender per room once, with its indexed name.
+func (s *Store) SenderNames(ctx context.Context) ([]SenderName, error) {
+	rows, err := s.db.Query(ctx, `SELECT room_id, sender, MIN(sender_name), COUNT(DISTINCT sender_name) > 1
+		FROM mcp_messages GROUP BY room_id, sender`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SenderName
+	for rows.Next() {
+		var n SenderName
+		if err := rows.Scan(&n.RoomID, &n.Sender, &n.Name, &n.Mixed); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Delete(ctx context.Context, eventID string) error {

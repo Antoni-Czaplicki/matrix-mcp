@@ -787,7 +787,7 @@ func registerTools(s *mcp.Server, app *App) {
 				}
 				done = append(done, "-"+t)
 			}
-			app.rooms.MarkDirty(room.ID)
+			app.rooms.MarkDirty(ctx, room.ID)
 			return map[string]any{"updated": done}, nil
 		})
 
