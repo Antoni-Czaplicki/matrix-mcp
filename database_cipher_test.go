@@ -152,6 +152,13 @@ func TestEncryptedDatabasePinsCompatibility(t *testing.T) {
 		if _, err := raw.ExecContext(ctx, fmt.Sprintf("PRAGMA cipher_default_compatibility = %d", version)); err != nil {
 			t.Fatal(err)
 		}
+		pageSize, hmac := "4096", "HMAC_SHA512"
+		if version == 3 {
+			pageSize, hmac = "1024", "HMAC_SHA1"
+		}
+		if err := checkSQLCipherDefaults(ctx, raw, pageSize, hmac); err != nil {
+			t.Fatalf("setting compatibility %d: %v", version, err)
+		}
 	}
 	t.Cleanup(func() { setDefault(4) })
 	cfg := Config{DataDir: t.TempDir(), DBKey: testDatabaseKey}

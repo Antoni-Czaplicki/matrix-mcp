@@ -2,6 +2,8 @@ FROM golang:1.27-alpine3.24 AS sqlcipher
 # Build SQLCipher from a pinned release instead of Alpine's older package so
 # plaintext and encrypted deployments run the same SQLite as go-sqlite3.
 ARG SQLCIPHER_VERSION=4.21.0
+# GitHub generates archive tarballs on demand. If the checksum ever stops
+# matching, re-verify the release before updating it.
 ARG SQLCIPHER_SHA256=d5dbdde14020dcfaf30467b76481d3ea69abfd587197ada3faa56da85749895e
 RUN apk add --no-cache gcc make musl-dev openssl-dev openssl-libs-static
 WORKDIR /tmp/sqlcipher

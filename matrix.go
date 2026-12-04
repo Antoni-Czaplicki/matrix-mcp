@@ -59,8 +59,10 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 		return nil, fmt.Errorf("invalid MATRIX_USER_ID: %w", err)
 	}
 	tokenMode := cfg.AccessToken != ""
-	// Verify the Matrix session before creating matrix-mcp.db, so a failed
-	// start does not leave a database behind for the next attempt.
+	// In token mode, verify the session before creating matrix-mcp.db, so a
+	// rejected token or unreachable homeserver leaves no database behind.
+	// Later steps such as password login or key upload can still fail after
+	// the database exists.
 	cli, err := newMatrixClient(ctx, cfg)
 	if err != nil {
 		return nil, err

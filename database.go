@@ -84,7 +84,7 @@ func openDatabase(ctx context.Context, cfg Config) (_ *dbutil.Database, fresh bo
 	}
 	// Force opening and key validation before crypto upgrades or login.
 	var count int
-	if err := db.QueryRow(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&count); err != nil {
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM sqlite_master").Scan(&count); err != nil {
 		_ = db.Close()
 		return nil, false, err
 	}
@@ -120,8 +120,27 @@ func prepareSQLCipher(ctx context.Context) error {
 	// still opens existing databases. go-sqlite3 reads the first page before
 	// ConnectHook runs, so the process-wide default is the only setting that
 	// applies to every pooled connection.
-	_, err = db.ExecContext(ctx, "PRAGMA cipher_default_compatibility = 4")
-	return err
+	if _, err := db.ExecContext(ctx, "PRAGMA cipher_default_compatibility = 4"); err != nil {
+		return err
+	}
+	return checkSQLCipherDefaults(ctx, db, "4096", "HMAC_SHA512")
+}
+
+// checkSQLCipherDefaults reads back settings that differ between SQLCipher
+// formats. SQLite ignores unknown pragmas, so a library that dropped
+// cipher_default_compatibility would otherwise fail silently.
+func checkSQLCipherDefaults(ctx context.Context, db *sql.DB, pageSize, hmac string) error {
+	var gotPageSize, gotHMAC string
+	if err := db.QueryRowContext(ctx, "PRAGMA cipher_default_page_size").Scan(&gotPageSize); err != nil {
+		return fmt.Errorf("read SQLCipher default page size: %w", err)
+	}
+	if err := db.QueryRowContext(ctx, "PRAGMA cipher_default_hmac_algorithm").Scan(&gotHMAC); err != nil {
+		return fmt.Errorf("read SQLCipher default HMAC algorithm: %w", err)
+	}
+	if gotPageSize != pageSize || gotHMAC != hmac {
+		return fmt.Errorf("SQLCipher defaults are page size %s and %s, want %s and %s", gotPageSize, gotHMAC, pageSize, hmac)
+	}
+	return nil
 }
 
 type cipherConnector struct {
@@ -138,10 +157,12 @@ func (c *cipherConnector) Connect(context.Context) (driver.Conn, error) {
 	// if the driver or library were to include the URI in its error text.
 	var sqliteErr sqlite3.Error
 	if errors.As(err, &sqliteErr) {
+		// Code.Error() is SQLite's fixed text for the result code, never the DSN.
+		reason := sqliteErr.Code.Error()
 		if sqliteErr.Code == sqlite3.ErrNotADB || sqliteErr.Code == sqlite3.ErrCorrupt {
-			return nil, errors.New("cannot read encrypted database: check DATABASE_KEY or migrate a plaintext database first")
+			return nil, fmt.Errorf("cannot read encrypted database (%s): check DATABASE_KEY or migrate a plaintext database first", reason)
 		}
-		return nil, fmt.Errorf("cannot open encrypted database (SQLite error %d)", sqliteErr.ExtendedCode)
+		return nil, fmt.Errorf("cannot open encrypted database: %s (SQLite error %d)", reason, sqliteErr.ExtendedCode)
 	}
 	return nil, errors.New("cannot open encrypted database")
 }
