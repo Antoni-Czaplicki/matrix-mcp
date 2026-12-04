@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -744,8 +745,8 @@ func (app *App) resolveRoomTarget(ctx context.Context, ref string) (roomTarget, 
 	}
 	if strings.HasPrefix(ref, "#") {
 		if err := app.checkRoomAlias(id.RoomAlias(ref)); err != nil {
-			// A joined room's own alias doesn't need a lookup that could create a portal.
-			// Canonical aliases aren't validated across servers, so require a unique claim.
+			// Use the cache only to find a candidate. The room's alias list
+			// confirms the mapping without resolving a portal-creating alias.
 			var claims []id.RoomID
 			for _, r := range app.rooms.List() {
 				if r.joined && r.Alias == ref {
@@ -756,7 +757,15 @@ func (app *App) resolveRoomTarget(ctx context.Context, ref string) (roomTarget, 
 			case 0:
 				return roomTarget{}, err
 			case 1:
-				return roomTarget{id: claims[0]}, app.cfg.ExcludedRoomIDs.check(claims[0])
+				roomID := claims[0]
+				if err := app.cfg.ExcludedRoomIDs.check(roomID); err != nil {
+					return roomTarget{}, err
+				}
+				aliases, listErr := app.cli.GetAliases(ctx, roomID)
+				if listErr != nil || aliases == nil || !slices.Contains(aliases.Aliases, id.RoomAlias(ref)) {
+					return roomTarget{}, err
+				}
+				return roomTarget{id: roomID}, nil
 			default:
 				return roomTarget{}, fmt.Errorf("%d joined rooms claim alias %s; pass the room ID instead", len(claims), ref)
 			}

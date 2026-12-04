@@ -336,6 +336,17 @@ func TestBridgeNamespaces(t *testing.T) {
 func TestCachedBridgeAlias(t *testing.T) {
 	ctx := context.Background()
 	app := &App{cfg: Config{ExcludedRoomIDs: roomExclusions{excludedRoom: {}}}, store: testStore(t), log: zerolog.Nop()}
+	cli, err := mautrix.NewClient("https://example.test", "@me:example.test", "synthetic-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.Client.Transport = roomPolicyTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/_matrix/client/v3/rooms/!unique:example.test/aliases" {
+			t.Fatalf("unexpected alias lookup: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"aliases":["#unrelated:example.test"]}`)), Header: http.Header{}}, nil
+	})
+	app.cli = cli
 	app.rooms = NewRoomCache(app)
 	for roomID, info := range map[id.RoomID]*RoomInfo{
 		"!family:example.test":   {Alias: "#whatsapp_family:example.test", joined: true},
@@ -347,11 +358,9 @@ func TestCachedBridgeAlias(t *testing.T) {
 		info.ID = roomID
 		app.rooms.rooms[roomID] = info
 	}
-	if target, err := app.resolveRoomTarget(ctx, "#whatsapp_unique:example.test"); err != nil || target.id != "!unique:example.test" {
-		t.Fatalf("unique joined alias: %v, %v", target, err)
-	}
 	for alias, want := range map[string]string{
 		"#whatsapp_family:example.test":  "2 joined rooms claim",
+		"#whatsapp_unique:example.test":  "pass the room ID",
 		"#whatsapp_left:example.test":    "pass the room ID",
 		"#whatsapp_private:example.test": "pass the room ID",
 	} {
@@ -435,6 +444,8 @@ func TestRoomExclusionsMCP(t *testing.T) {
 		case path == "rooms/!allowed:example.test/context/$history":
 			body = `{"event":{"type":"m.room.message","room_id":"!allowed:example.test","event_id":"$history","sender":"@alice:example.test",
 				"origin_server_ts":1,"content":{"msgtype":"m.text","body":"allowed context"}}}`
+		case path == "rooms/!ghosts:example.test/aliases":
+			body = `{"aliases":["#whatsapp_group:example.test"]}`
 		case path == "rooms/!ghosts:example.test/state":
 			// A group chat with a bridge ghost but no bridge bot or portal state.
 			body = `[{"type":"m.room.name","state_key":"","content":{"name":"Ghost group"}},
@@ -526,7 +537,7 @@ func TestRoomExclusionsMCP(t *testing.T) {
 			t.Fatalf("get_room %s: %s", alias, got)
 		}
 	}
-	// A joined room's bridge alias resolves from the cache; other aliases still use the directory.
+	// A joined room's bridge alias is verified by room ID; other aliases still use the directory.
 	if got := call("get_room", map[string]any{"room": "#whatsapp_group:example.test"}, false); !strings.Contains(got, "!ghosts:example.test") {
 		t.Fatalf("get_room by a joined room's alias: %s", got)
 	}
@@ -556,7 +567,7 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	call("send_message", map[string]any{"room": "Ghost group", "text": "!wa login"}, true)
 	call("send_message", map[string]any{"room": "Ghost group", "text": "> <@whatsapp_123:example.test> hi\n\n!wa login"}, true)
 	call("send_message", map[string]any{"room": "Ghost group", "text": "ordinary group message"}, false)
-	// A joined room's bridge alias resolves from the cache for sends and joins too.
+	// A joined room's bridge alias is verified by room ID for sends and joins too.
 	call("send_message", map[string]any{"room": "#whatsapp_group:example.test", "text": "sent by alias"}, false)
 	if got := call("join_room", map[string]any{"room": "#whatsapp_group:example.test"}, false); !strings.Contains(got, "!ghosts:example.test") {
 		t.Fatalf("join_room by a joined room's alias: %s", got)
