@@ -1,0 +1,278 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/dbutil"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+)
+
+const allowedRoom id.RoomID = "!allowed:example.test"
+const excludedRoom id.RoomID = "!excluded:example.test"
+
+func TestParseRoomExclusions(t *testing.T) {
+	exclusions, err := parseRoomExclusions(" !excluded:example.test, !serverless, !serverless ")
+	if err != nil || len(exclusions) != 2 || !exclusions.contains(excludedRoom) || !exclusions.contains("!serverless") {
+		t.Fatalf("got %v, %v", exclusions, err)
+	}
+	for _, invalid := range []string{"#alias:example.test", "room name", "!", "!room:", "!:example.test", "!good:example.test,", "!with space:example.test"} {
+		if _, err := parseRoomExclusions(invalid); err == nil {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+	if exclusions, err := parseRoomExclusions("  "); err != nil || len(exclusions) != 0 {
+		t.Fatalf("blank policy: %v, %v", exclusions, err)
+	}
+}
+
+func TestRoomExclusionsPurgeAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "matrix-mcp.db")
+	open := func(policy roomExclusions) *Store {
+		t.Helper()
+		db, err := dbutil.NewWithDialect("file:"+path+"?_txlock=immediate", "sqlite3-fk-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &Store{db: db, exclusions: policy}
+		if err := s.Init(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return s
+	}
+
+	allowed := &Message{EventID: "$allowed", RoomID: allowedRoom.String(), Body: "shared allowed", TS: 1}
+	excluded := &Message{EventID: "$excluded", RoomID: excludedRoom.String(), Body: "shared excluded", TS: 2}
+
+	original := open(nil)
+	for _, m := range []*Message{allowed, excluded} {
+		roomID := id.RoomID(m.RoomID)
+		if err := original.Index(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		original.SaveActivity(ctx, roomID, &activity{TS: m.TS, Preview: m.Body})
+		if err := original.MarkBackfilled(ctx, roomID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := original.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := open(roomExclusions{excludedRoom: {}})
+	for _, query := range []SearchQuery{{Text: "shared", Limit: 1}, {Limit: 1}} {
+		hits, err := s.Search(ctx, query)
+		if err != nil || len(hits) != 1 || hits[0].EventID != allowed.EventID {
+			t.Fatalf("search before purge: %+v, %v", hits, err)
+		}
+	}
+	if err := s.PurgeExcludedRooms(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Index(ctx, excluded); err != nil {
+		t.Fatal(err)
+	}
+	s.SaveActivity(ctx, excludedRoom, &activity{Preview: excluded.Body})
+	if err := s.MarkBackfilled(ctx, excludedRoom); err == nil {
+		t.Fatal("excluded room's backfill marker accepted")
+	}
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen without the policy to verify physical table rows are absent
+	// independently of the search and write guards.
+	reopened := open(nil)
+	hits, err := reopened.Search(ctx, SearchQuery{Text: "shared", Limit: 10})
+	if err != nil || len(hits) != 1 || hits[0].EventID != allowed.EventID {
+		t.Fatalf("search after reopen: %+v, %v", hits, err)
+	}
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM mcp_messages WHERE event_id = $1`,
+		`SELECT COUNT(*) FROM mcp_messages_fts WHERE event_id = $1`,
+	} {
+		var n int
+		if err := reopened.db.QueryRow(ctx, q, excluded.EventID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("excluded rows for %s: %d, %v", q, n, err)
+		}
+	}
+	if act, err := reopened.LoadActivity(ctx); err != nil || len(act) != 1 || act[allowedRoom] == nil {
+		t.Fatalf("activity after reopen: %+v, %v", act, err)
+	}
+	if marker, err := reopened.GetKV(ctx, "backfilled:"+excludedRoom.String()); err != nil || marker != "" {
+		t.Fatalf("excluded backfill marker after reopen: %q, %v", marker, err)
+	}
+	if marker, err := reopened.GetKV(ctx, "backfilled:"+allowedRoom.String()); err != nil || marker == "" {
+		t.Fatalf("allowed backfill marker after reopen: %q, %v", marker, err)
+	}
+}
+
+type roomPolicyTransport func(*http.Request) (*http.Response, error)
+
+func (f roomPolicyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestRoomExclusionsMCP(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	s := testStore(t)
+	s.exclusions = roomExclusions{excludedRoom: {}}
+	cli, err := mautrix.NewClient("https://example.test", "@me:example.test", "synthetic-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	var portal atomic.Bool
+	portal.Store(true)
+	cli.Client.Transport = roomPolicyTransport(func(req *http.Request) (*http.Response, error) {
+		const prefix = "/_matrix/client/v3/"
+		path := strings.TrimPrefix(req.URL.Path, prefix)
+		var body string
+		switch {
+		case path == "joined_rooms":
+			body = `{"joined_rooms":["!allowed:example.test","!excluded:example.test"]}`
+		case path == "rooms/!allowed:example.test/state":
+			body = `[{"type":"m.room.name","state_key":"","content":{"name":"Allowed chat"}},
+				{"type":"m.room.member","state_key":"@me:example.test","content":{"membership":"join"}},
+				{"type":"m.room.member","state_key":"@slackbot:example.test","content":{"membership":"join"}}`
+			if portal.Load() {
+				body += `,{"type":"m.bridge","state_key":"portal","sender":"@slackbot:example.test","content":{
+					"bridgebot":"@slackbot:example.test","protocol":{"id":"slack"},"channel":{"id":"fixture"}}}`
+			}
+			body += "]"
+		case path == "directory/room/#private:example.test":
+			body = `{"room_id":"!excluded:example.test","servers":["example.test"]}`
+		case path == "directory/room/#allowed:example.test":
+			body = `{"room_id":"!allowed:example.test","servers":["example.test"]}`
+		case path == "rooms/!allowed:example.test/messages":
+			body = `{"chunk":[{"type":"m.room.message","event_id":"$history","sender":"@alice:example.test",
+				"origin_server_ts":12345,"content":{"msgtype":"m.text","body":"allowed history"}}]}`
+		case req.Method == http.MethodPut && strings.HasPrefix(path, "rooms/!allowed:example.test/send/m.room.message/"):
+			writes.Add(1)
+			body = `{"event_id":"$sent"}`
+		case req.Method == http.MethodPost && path == "join/!allowed:example.test" && req.URL.Query().Get("via") == "example.test":
+			body = `{"room_id":"!allowed:example.test"}`
+		default:
+			t.Errorf("unexpected Matrix call: %s %s", req.Method, req.URL)
+			return nil, fmt.Errorf("unexpected Matrix request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": {"application/json"}}}, nil
+	})
+	app := &App{cfg: Config{ExcludedRoomIDs: s.exclusions, BackfillPerRoom: 1, BridgeCommandPrefixes: "/bridge"}, store: s, cli: cli, log: zerolog.Nop(), waiters: map[int]*waiter{}}
+	app.rooms = NewRoomCache(app)
+	app.rooms.LoadAll(ctx)
+	app.rooms.AddInvite(excludedRoom)
+	app.ready.Store(true)
+	server := mcp.NewServer(&mcp.Implementation{Name: "matrix-mcp-test", Version: "test"}, nil)
+	registerTools(server, app)
+	st, ct := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = serverSession.Close() })
+	client := mcp.NewClient(&mcp.Implementation{Name: "matrix-mcp-test-client", Version: "test"}, nil)
+	session, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	call := func(name string, args map[string]any, wantErr bool) string {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.IsError != wantErr {
+			t.Fatalf("%s error = %v, want %v, content: %v", name, res.IsError, wantErr, res.Content)
+		}
+		return res.Content[0].(*mcp.TextContent).Text
+	}
+
+	for _, ref := range []string{excludedRoom.String(), "#private:example.test", "Private chat"} {
+		for _, action := range []string{"get_room", "read_messages", "join_room", "leave_room", "backfill_room", "wait_for_messages"} {
+			call(action, map[string]any{"room": ref}, true)
+		}
+		call("send_message", map[string]any{"room": ref, "text": "never sent"}, true)
+		call("send_file", map[string]any{"room": ref, "base64_data": "eA=="}, true)
+		call("download_media", map[string]any{"room": ref, "message_id": "$excluded"}, true)
+	}
+	call("download_media", map[string]any{"room": allowedRoom, "message_id": "$raw", "event": map[string]any{"room_id": allowedRoom}}, true)
+	for _, name := range []string{"matrix_api", "decrypt_events", "bridge_command"} {
+		if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name}); err == nil {
+			t.Errorf("restricted tool %s is callable", name)
+		}
+	}
+	if got := call("list_rooms", nil, false); !strings.Contains(got, allowedRoom.String()) || strings.Contains(got, excludedRoom.String()) {
+		t.Fatalf("list_rooms: %s", got)
+	}
+	call("join_room", map[string]any{"room": "#allowed:example.test"}, false)
+	if got := call("read_messages", map[string]any{"room": "Allowed chat"}, false); !strings.Contains(got, "allowed history") {
+		t.Fatalf("read_messages: %s", got)
+	}
+	call("send_message", map[string]any{"room": allowedRoom, "text": "hello portal"}, false)
+	call("send_message", map[string]any{"room": allowedRoom, "text": "!slack start-chat someone"}, true)
+	call("send_message", map[string]any{"room": allowedRoom, "text": "/bridge login"}, true)
+	call("edit_message", map[string]any{"room": allowedRoom, "message_id": "$sent", "text": "!slack start-chat someone"}, true)
+	call("send_file", map[string]any{"room": allowedRoom, "base64_data": "eA==", "caption": "!slack login"}, true)
+	call("send_file", map[string]any{"room": allowedRoom, "base64_data": "eA==", "filename": "!slack login", "caption": "ordinary caption"}, true)
+
+	// A send must refresh the bridge state instead of trusting the prior portal snapshot.
+	portal.Store(false)
+	call("send_message", map[string]any{"room": allowedRoom, "text": "unprefixed command"}, true)
+	call("edit_message", map[string]any{"room": allowedRoom, "message_id": "$sent", "text": "command"}, true)
+	call("send_file", map[string]any{"room": allowedRoom, "base64_data": "eA=="}, true)
+	if got := writes.Load(); got != 1 {
+		t.Fatalf("Matrix sends = %d, want 1", got)
+	}
+
+	newEvent := func(room id.RoomID, eventID, body string) *event.Event {
+		return &event.Event{RoomID: room, ID: id.EventID(eventID), Timestamp: 23456, Sender: "@alice:example.test", Type: event.EventMessage,
+			Content: event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: body}}}
+	}
+	// Wait through MCP, then dispatch two timeline events as the syncer would.
+	done := make(chan string, 1)
+	go func() {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "wait_for_messages", Arguments: map[string]any{"timeout_seconds": 4}})
+		if err != nil || res.IsError {
+			done <- fmt.Sprintf("wait error: %v, %v", res, err)
+			return
+		}
+		done <- res.Content[0].(*mcp.TextContent).Text
+	}()
+	for {
+		app.waitMu.Lock()
+		waiting := len(app.waiters) > 0
+		app.waitMu.Unlock()
+		if waiting {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("wait_for_messages did not register a waiter")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	app.onEvent(ctx, newEvent(excludedRoom, "$excluded", "shared excluded live"))
+	app.onEvent(ctx, newEvent(allowedRoom, "$allowed", "shared allowed live"))
+	if got := <-done; !strings.Contains(got, "allowed live") || strings.Contains(got, "excluded live") {
+		t.Fatalf("wait_for_messages: %s", got)
+	}
+	if got := call("search_messages", map[string]any{"query": "shared"}, false); !strings.Contains(got, "allowed live") || strings.Contains(got, "excluded live") {
+		t.Fatalf("search_messages: %s", got)
+	}
+}

@@ -79,7 +79,7 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 			_ = db.Close()
 		}
 	}()
-	store := &Store{db: db}
+	store := &Store{db: db, exclusions: cfg.ExcludedRoomIDs}
 	if err = store.Init(ctx); err != nil {
 		return nil, fmt.Errorf("init store: %w", err)
 	}
@@ -113,6 +113,9 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 		return nil, fmt.Errorf("bind store to Matrix device: %w", err)
 	}
 	cli.Crypto = helper
+	if err = app.store.PurgeExcludedRooms(ctx); err != nil {
+		return nil, fmt.Errorf("purge excluded rooms: %w", err)
+	}
 	app.rooms = NewRoomCache(app)
 	app.log.Info().Stringer("user_id", cli.UserID).Stringer("device_id", cli.DeviceID).Msg("logged in")
 
@@ -126,8 +129,12 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 	}
 
 	syncer := cli.Syncer.(*mautrix.DefaultSyncer)
+	var excludedRooms []id.RoomID
+	for roomID := range cfg.ExcludedRoomIDs {
+		excludedRooms = append(excludedRooms, roomID)
+	}
 	syncer.FilterJSON = &mautrix.Filter{
-		Room: &mautrix.RoomFilter{Timeline: &mautrix.FilterPart{Limit: 30}},
+		Room: &mautrix.RoomFilter{NotRooms: excludedRooms, Timeline: &mautrix.FilterPart{Limit: 30}},
 	}
 	syncer.OnSync(app.onSync)
 	syncer.OnEvent(app.onEvent)
@@ -226,6 +233,9 @@ func (app *App) Close() {
 func (app *App) onSync(ctx context.Context, resp *mautrix.RespSync, since string) bool {
 	app.lastSyncOK.Store(time.Now().Unix())
 	for roomID, room := range resp.Rooms.Join {
+		if app.cfg.ExcludedRoomIDs.contains(roomID) {
+			continue
+		}
 		if app.rooms.NoteJoined(roomID, app.ready.Load()) {
 			go app.loadJoinedRoom(context.WithoutCancel(ctx), roomID)
 		}
@@ -328,7 +338,7 @@ func (app *App) loadJoinedRoom(ctx context.Context, roomID id.RoomID) {
 }
 
 func (app *App) onEvent(ctx context.Context, evt *event.Event) {
-	if evt.RoomID == "" {
+	if evt.RoomID == "" || app.cfg.ExcludedRoomIDs.contains(evt.RoomID) {
 		return
 	}
 	if evt.Type == event.AccountDataRoomTags {
@@ -366,6 +376,9 @@ func (app *App) onEvent(ctx context.Context, evt *event.Event) {
 
 // ingest updates the search index and room activity for a timeline event.
 func (app *App) ingest(ctx context.Context, evt *event.Event) {
+	if app.cfg.ExcludedRoomIDs.contains(evt.RoomID) {
+		return
+	}
 	var msg *Message
 	func() {
 		app.senderMu.RLock()
@@ -385,9 +398,9 @@ func (app *App) ingest(ctx context.Context, evt *event.Event) {
 	}
 	switch msg.Kind {
 	case "redaction":
-		_ = app.store.Delete(ctx, msg.Redacts)
+		_ = app.store.Delete(ctx, evt.RoomID, msg.Redacts)
 	case "edit":
-		_ = app.store.UpdateBody(ctx, msg.Edits, msg.Body)
+		_ = app.store.UpdateBody(ctx, evt.RoomID, msg.Edits, msg.Body)
 	case "reaction", "undecryptable", "membership", "room_name", "room_topic", "deleted":
 	default:
 		app.rooms.Touch(ctx, evt.RoomID, msg)
@@ -410,6 +423,9 @@ func (app *App) removeWaiter(n int) {
 }
 
 func (app *App) notifyWaiters(evt *event.Event) {
+	if app.cfg.ExcludedRoomIDs.contains(evt.RoomID) {
+		return
+	}
 	app.waitMu.Lock()
 	defer app.waitMu.Unlock()
 	for _, w := range app.waiters {
@@ -446,6 +462,9 @@ func (app *App) decryptIfNeeded(ctx context.Context, evt *event.Event) *event.Ev
 
 // fetchHistory pages backwards from `from` (empty = latest) and returns decrypted events oldest-first.
 func (app *App) fetchHistory(ctx context.Context, roomID id.RoomID, from string, limit int) ([]*event.Event, string, error) {
+	if err := app.cfg.ExcludedRoomIDs.check(roomID); err != nil {
+		return nil, "", err
+	}
 	resp, err := app.cli.Messages(ctx, roomID, from, "", mautrix.DirectionBackward, nil, limit)
 	if err != nil {
 		return nil, "", err
@@ -480,7 +499,7 @@ func (app *App) backfillAll(ctx context.Context) {
 
 // backfillOnce indexes a room's history unless that already happened. It reports whether it did the work.
 func (app *App) backfillOnce(ctx context.Context, roomID id.RoomID) bool {
-	if app.cfg.BackfillPerRoom <= 0 {
+	if app.cfg.BackfillPerRoom <= 0 || app.cfg.ExcludedRoomIDs.contains(roomID) {
 		return false
 	}
 	if done, _ := app.store.GetKV(ctx, "backfilled:"+roomID.String()); done != "" {
@@ -491,7 +510,7 @@ func (app *App) backfillOnce(ctx context.Context, roomID id.RoomID) bool {
 		app.log.Warn().Err(err).Stringer("room_id", roomID).Msg("backfill failed")
 		return false
 	}
-	_ = app.store.SetKV(ctx, "backfilled:"+roomID.String(), time.Now().UTC().Format(time.RFC3339))
+	_ = app.store.MarkBackfilled(ctx, roomID)
 	app.log.Debug().Stringer("room_id", roomID).Int("events", n).Msg("backfilled room")
 	return true
 }

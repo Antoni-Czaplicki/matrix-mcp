@@ -75,13 +75,13 @@ func TestStoreSearch(t *testing.T) {
 	eq("date range", search(SearchQuery{Sender: "", Text: "", After: 1500, Before: 3000, RoomID: ""}), "$2")
 	eq("limit", search(SearchQuery{After: 1, Limit: 2}), "$3", "$2")
 
-	if err := s.UpdateBody(ctx, "$2", "edited: totally different"); err != nil {
+	if err := s.UpdateBody(ctx, "!a:x", "$2", "edited: totally different"); err != nil {
 		t.Fatal(err)
 	}
 	eq("edit replaces old text", search(SearchQuery{Text: "thanks"}))
 	eq("edit indexes new text", search(SearchQuery{Text: "totally"}), "$2")
 
-	if err := s.Delete(ctx, "$1"); err != nil {
+	if err := s.Delete(ctx, "!a:x", "$1"); err != nil {
 		t.Fatal(err)
 	}
 	eq("deleted message gone", search(SearchQuery{Text: "example"}))

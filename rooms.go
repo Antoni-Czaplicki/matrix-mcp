@@ -32,18 +32,21 @@ type RoomInfo struct {
 	Highlights  int       `json:"mentions,omitempty"`
 	BotUser     id.UserID `json:"bridge_bot,omitempty"`
 
-	lastTS int64
-	dirty  bool
+	lastTS                   int64
+	dirty                    bool
+	hasBridgeBot             bool
+	possibleBridgeManagement bool
 }
 
 type RoomCache struct {
-	app     *App
-	mu      sync.RWMutex
-	rooms   map[id.RoomID]*RoomInfo
-	invites map[id.RoomID]bool
-	loading map[id.RoomID]bool // rooms joined while running that are being loaded
-	loadSem chan struct{}
-	act     map[id.RoomID]*activity
+	app        *App
+	exclusions roomExclusions
+	mu         sync.RWMutex
+	rooms      map[id.RoomID]*RoomInfo
+	invites    map[id.RoomID]bool
+	loading    map[id.RoomID]bool // rooms joined while running that are being loaded
+	loadSem    chan struct{}
+	act        map[id.RoomID]*activity
 	// reloading holds rooms with a queued or running background reload.
 	reloading map[id.RoomID]bool
 	dirtyGen  map[id.RoomID]uint64
@@ -58,7 +61,7 @@ func NewRoomCache(app *App) *RoomCache {
 		act = map[id.RoomID]*activity{}
 	}
 	return &RoomCache{
-		app: app, rooms: map[id.RoomID]*RoomInfo{}, invites: map[id.RoomID]bool{},
+		app: app, exclusions: app.cfg.ExcludedRoomIDs, rooms: map[id.RoomID]*RoomInfo{}, invites: map[id.RoomID]bool{},
 		loading: map[id.RoomID]bool{}, loadSem: make(chan struct{}, 4), act: act,
 		reloading: map[id.RoomID]bool{}, dirtyGen: map[id.RoomID]uint64{},
 		loadedGen: map[id.RoomID]uint64{}, leaveGen: map[id.RoomID]uint64{},
@@ -87,6 +90,9 @@ func (rc *RoomCache) LoadAll(ctx context.Context) {
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for _, roomID := range resp.JoinedRooms {
+		if rc.exclusions.contains(roomID) {
+			continue
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(roomID id.RoomID) {
@@ -174,7 +180,11 @@ func (rc *RoomCache) load(ctx context.Context, roomID id.RoomID, seedMembers boo
 }
 
 func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers bool, startDirty, startLeave uint64, fromWorker bool) (*RoomInfo, error) {
+	if err := rc.exclusions.check(roomID); err != nil {
+		return nil, err
+	}
 	state, err := rc.fetchState(ctx, roomID, seedMembers, startDirty)
+
 	if err != nil {
 		return nil, err
 	}
@@ -218,12 +228,17 @@ func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers b
 	}
 	// Portal rooms carry bridge state; a bridge bot's management room does not.
 	portal := false
+	portalBots := make(map[id.UserID]bool)
 	for _, bt := range []event.Type{event.StateBridge, event.StateHalfShotBridge} {
 		for _, evt := range state[bt] {
 			portal = true
 			parse(evt)
 			if c, ok := evt.Content.Parsed.(*event.BridgeEventContent); ok && c.Protocol.ID != "" {
 				info.Network = normalizeNetwork(c.Protocol.ID)
+				if c.Channel.ID != "" && c.BridgeBot != "" && evt.Sender == c.BridgeBot {
+					portalBots[c.BridgeBot] = true
+					info.hasBridgeBot = true
+				}
 			}
 		}
 	}
@@ -243,6 +258,12 @@ func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers b
 	var bot id.UserID
 	ghosts := 0
 	for _, uid := range others {
+		if rc.app.isBridgeBot(uid) {
+			info.hasBridgeBot = true
+			if !portalBots[uid] {
+				info.possibleBridgeManagement = true
+			}
+		}
 		n, isBot := networkOf(uid)
 		if n != "" && info.Network == "" {
 			info.Network = n
@@ -380,6 +401,9 @@ func (rc *RoomCache) applyActivity(info *RoomInfo) {
 }
 
 func (rc *RoomCache) Get(ctx context.Context, roomID id.RoomID) (*RoomInfo, error) {
+	if err := rc.exclusions.check(roomID); err != nil {
+		return nil, err
+	}
 	rc.mu.RLock()
 	info, ok := rc.rooms[roomID]
 	var cp RoomInfo
@@ -517,6 +541,9 @@ func (rc *RoomCache) Forget(roomID id.RoomID) {
 }
 
 func (rc *RoomCache) AddInvite(roomID id.RoomID) {
+	if rc.exclusions.contains(roomID) {
+		return
+	}
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	if _, joined := rc.rooms[roomID]; !joined {
@@ -529,6 +556,9 @@ func (rc *RoomCache) AddInvite(roomID id.RoomID) {
 // must then call FinishLoading. With loadNew false (during startup, when LoadAll covers every
 // joined room) it only clears the invite.
 func (rc *RoomCache) NoteJoined(roomID id.RoomID, loadNew bool) bool {
+	if rc.exclusions.contains(roomID) {
+		return false
+	}
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	delete(rc.invites, roomID)
@@ -551,7 +581,9 @@ func (rc *RoomCache) Invites() []id.RoomID {
 	defer rc.mu.RUnlock()
 	out := make([]id.RoomID, 0, len(rc.invites))
 	for r := range rc.invites {
-		out = append(out, r)
+		if !rc.exclusions.contains(r) {
+			out = append(out, r)
+		}
 	}
 	return out
 }
@@ -572,6 +604,9 @@ func (rc *RoomCache) activityFor(roomID id.RoomID) *activity {
 }
 
 func (rc *RoomCache) SetUnread(ctx context.Context, roomID id.RoomID, unread, highlights int) {
+	if rc.exclusions.contains(roomID) {
+		return
+	}
 	rc.mu.Lock()
 	a := rc.activityFor(roomID)
 	a.Unread, a.Highlights = unread, highlights
@@ -584,6 +619,9 @@ func (rc *RoomCache) SetUnread(ctx context.Context, roomID id.RoomID, unread, hi
 }
 
 func (rc *RoomCache) Touch(ctx context.Context, roomID id.RoomID, m *Message) {
+	if rc.exclusions.contains(roomID) {
+		return
+	}
 	rc.mu.Lock()
 	a := rc.activityFor(roomID)
 	if m.TS <= a.TS {
@@ -634,6 +672,9 @@ func (rc *RoomCache) List() []*RoomInfo {
 	rc.mu.RLock()
 	out := make([]*RoomInfo, 0, len(rc.rooms))
 	for _, r := range rc.rooms {
+		if rc.exclusions.contains(r.ID) {
+			continue
+		}
 		cp := *r
 		out = append(out, &cp)
 	}
@@ -642,21 +683,36 @@ func (rc *RoomCache) List() []*RoomInfo {
 	return out
 }
 
-// Resolve accepts a room ID, an alias or a unique (case-insensitive) part of a room name.
+type roomTarget struct {
+	id  id.RoomID
+	via []string
+}
+
 func (app *App) resolveRoom(ctx context.Context, ref string) (*RoomInfo, error) {
+	target, err := app.resolveRoomTarget(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return app.rooms.Get(ctx, target.id)
+}
+
+// resolveRoomTarget resolves aliases before any room-scoped action. The join tool
+// also uses the returned servers to route a federated join to the resolved ID.
+func (app *App) resolveRoomTarget(ctx context.Context, ref string) (roomTarget, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return nil, fmt.Errorf("room is required")
+		return roomTarget{}, fmt.Errorf("room is required")
 	}
 	if strings.HasPrefix(ref, "!") {
-		return app.rooms.Get(ctx, id.RoomID(ref))
+		roomID := id.RoomID(ref)
+		return roomTarget{id: roomID}, app.cfg.ExcludedRoomIDs.check(roomID)
 	}
 	if strings.HasPrefix(ref, "#") {
 		resp, err := app.cli.ResolveAlias(ctx, id.RoomAlias(ref))
 		if err != nil {
-			return nil, fmt.Errorf("resolve alias: %w", err)
+			return roomTarget{}, fmt.Errorf("resolve alias: %w", err)
 		}
-		return app.rooms.Get(ctx, resp.RoomID)
+		return roomTarget{id: resp.RoomID, via: resp.Servers}, app.cfg.ExcludedRoomIDs.check(resp.RoomID)
 	}
 	needle := strings.ToLower(ref)
 	var exact, partial []*RoomInfo
@@ -674,9 +730,9 @@ func (app *App) resolveRoom(ctx context.Context, ref string) (*RoomInfo, error) 
 	}
 	switch len(matches) {
 	case 0:
-		return nil, fmt.Errorf("no room matches %q; use list_rooms to find it", ref)
+		return roomTarget{}, fmt.Errorf("no room matches %q; use list_rooms to find it", ref)
 	case 1:
-		return app.rooms.Get(ctx, matches[0].ID)
+		return roomTarget{id: matches[0].ID}, app.cfg.ExcludedRoomIDs.check(matches[0].ID)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%q matches %d rooms, pass a room_id instead:", ref, len(matches))
@@ -687,5 +743,5 @@ func (app *App) resolveRoom(ctx context.Context, ref string) (*RoomInfo, error) 
 		}
 		fmt.Fprintf(&b, "\n- %s (%s, %s) %s", r.Name, r.Kind, r.Network, r.ID)
 	}
-	return nil, fmt.Errorf("%s", b.String())
+	return roomTarget{}, fmt.Errorf("%s", b.String())
 }

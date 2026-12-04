@@ -6,13 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"go.mau.fi/util/dbutil"
 	"maunium.net/go/mautrix/id"
 )
 
 type Store struct {
-	db *dbutil.Database
+	db         *dbutil.Database
+	exclusions roomExclusions
 }
 
 func (s *Store) Init(ctx context.Context) error {
@@ -63,6 +65,31 @@ func (s *Store) Init(ctx context.Context) error {
 		return s.SetKV(ctx, "schema_version", "3")
 	}
 	return nil
+}
+
+// PurgeExcludedRooms removes every excluded room from all MCP-owned tables
+// together, before loading cached activity or starting sync.
+func (s *Store) PurgeExcludedRooms(ctx context.Context) error {
+	if len(s.exclusions) == 0 {
+		return nil
+	}
+	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
+		for roomID := range s.exclusions {
+			for _, q := range []string{
+				`DELETE FROM mcp_messages_fts WHERE event_id IN (SELECT event_id FROM mcp_messages WHERE room_id = $1)`,
+				`DELETE FROM mcp_messages WHERE room_id = $1`,
+				`DELETE FROM mcp_room_activity WHERE room_id = $1`,
+			} {
+				if _, err := s.db.Exec(ctx, q, roomID); err != nil {
+					return err
+				}
+			}
+			if _, err := s.db.Exec(ctx, `DELETE FROM mcp_kv WHERE key = $1`, "backfilled:"+roomID.String()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) rebuildFTS(ctx context.Context) error {
@@ -150,8 +177,15 @@ func (s *Store) BindMatrixDevice(ctx context.Context, user id.UserID, device id.
 	})
 }
 
+func (s *Store) MarkBackfilled(ctx context.Context, roomID id.RoomID) error {
+	if err := s.exclusions.check(roomID); err != nil {
+		return err
+	}
+	return s.SetKV(ctx, "backfilled:"+roomID.String(), time.Now().UTC().Format(time.RFC3339))
+}
+
 func (s *Store) Index(ctx context.Context, m *Message) error {
-	if m.EventID == "" {
+	if s.exclusions.contains(id.RoomID(m.RoomID)) || m.EventID == "" {
 		return nil
 	}
 	body := m.Body
@@ -172,12 +206,12 @@ func (s *Store) Index(ctx context.Context, m *Message) error {
 	})
 }
 
-func (s *Store) UpdateBody(ctx context.Context, eventID, body string) error {
-	if eventID == "" {
+func (s *Store) UpdateBody(ctx context.Context, roomID id.RoomID, eventID, body string) error {
+	if s.exclusions.contains(roomID) || eventID == "" {
 		return nil
 	}
 	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
-		res, err := s.db.Exec(ctx, `UPDATE mcp_messages SET body = $2 WHERE event_id = $1`, eventID, body)
+		res, err := s.db.Exec(ctx, `UPDATE mcp_messages SET body = $2 WHERE event_id = $1 AND room_id = $3`, eventID, body, roomID)
 		if err != nil {
 			return err
 		}
@@ -236,15 +270,19 @@ func (s *Store) SenderNames(ctx context.Context) ([]SenderName, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) Delete(ctx context.Context, eventID string) error {
-	if eventID == "" {
+func (s *Store) Delete(ctx context.Context, roomID id.RoomID, eventID string) error {
+	if s.exclusions.contains(roomID) || eventID == "" {
 		return nil
 	}
 	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
-		if _, err := s.db.Exec(ctx, `DELETE FROM mcp_messages WHERE event_id = $1`, eventID); err != nil {
+		res, err := s.db.Exec(ctx, `DELETE FROM mcp_messages WHERE event_id = $1 AND room_id = $2`, eventID, roomID)
+		if err != nil {
 			return err
 		}
-		_, err := s.db.Exec(ctx, `DELETE FROM mcp_messages_fts WHERE event_id = $1`, eventID)
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		_, err = s.db.Exec(ctx, `DELETE FROM mcp_messages_fts WHERE event_id = $1`, eventID)
 		return err
 	})
 }
@@ -307,6 +345,13 @@ func (s *Store) Search(ctx context.Context, sq SearchQuery) ([]SearchHit, error)
 	if sq.RoomID != "" {
 		q += ` AND m.room_id = ` + arg(sq.RoomID.String())
 	}
+	if len(s.exclusions) > 0 {
+		params := make([]string, 0, len(s.exclusions))
+		for roomID := range s.exclusions {
+			params = append(params, arg(roomID.String()))
+		}
+		q += ` AND m.room_id NOT IN (` + strings.Join(params, ", ") + `)`
+	}
 	if sq.Sender != "" {
 		p := arg(sq.Sender)
 		q += ` AND (m.sender = ` + p + ` OR m.sender_name LIKE '%' || ` + p + ` || '%')`
@@ -367,6 +412,9 @@ func (s *Store) LoadActivity(ctx context.Context) (map[id.RoomID]*activity, erro
 }
 
 func (s *Store) SaveActivity(ctx context.Context, roomID id.RoomID, a *activity) {
+	if s.exclusions.contains(roomID) {
+		return
+	}
 	_, _ = s.db.Exec(ctx, `INSERT INTO mcp_room_activity (room_id, ts, preview, sender, unread, highlights) VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (room_id) DO UPDATE SET ts = excluded.ts, preview = excluded.preview, sender = excluded.sender, unread = excluded.unread, highlights = excluded.highlights`,
 		roomID.String(), a.TS, a.Preview, a.Sender, a.Unread, a.Highlights)
