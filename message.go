@@ -44,21 +44,29 @@ func fmtTS(ms int64) string {
 }
 
 func (app *App) displayName(ctx context.Context, roomID id.RoomID, userID id.UserID) string {
-	if name := app.memberName(ctx, roomID, userID); name != "" {
-		return name
+	if app.cli.StateStore != nil {
+		if member, err := app.cli.StateStore.GetMember(ctx, roomID, userID); err == nil && member != nil && member.Displayname != "" {
+			return member.Displayname
+		}
 	}
 	localpart, _, _ := userID.Parse()
 	return localpart
 }
 
-// memberName returns the user's display name in the room from the state store, or "" if unknown.
-func (app *App) memberName(ctx context.Context, roomID id.RoomID, userID id.UserID) string {
+// joinedMemberName returns the effective display name of a currently joined
+// member from the state store (falling back to the MXID localpart when empty),
+// or ("", false) if the user is not currently joined.
+func (app *App) joinedMemberName(ctx context.Context, roomID id.RoomID, userID id.UserID) (string, bool) {
 	if app.cli.StateStore != nil {
-		if member, err := app.cli.StateStore.GetMember(ctx, roomID, userID); err == nil && member != nil {
-			return member.Displayname
+		if member, err := app.cli.StateStore.GetMember(ctx, roomID, userID); err == nil && member != nil && member.Membership == event.MembershipJoin {
+			if member.Displayname != "" {
+				return member.Displayname, true
+			}
+			localpart, _, _ := userID.Parse()
+			return localpart, true
 		}
 	}
-	return ""
+	return "", false
 }
 
 // syncSenderNames updates indexed sender names that no longer match the members'
@@ -74,15 +82,27 @@ func (app *App) syncSenderNames(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		name := app.memberName(ctx, id.RoomID(n.RoomID), id.UserID(n.Sender))
-		if name == "" || (name == n.Name && !n.Mixed) {
-			continue
-		}
-		if err := app.store.RenameSender(ctx, n.RoomID, n.Sender, name); err != nil {
+		var renamed bool
+		err := func() error {
+			app.senderMu.Lock()
+			defer app.senderMu.Unlock()
+			name, ok := app.joinedMemberName(ctx, id.RoomID(n.RoomID), id.UserID(n.Sender))
+			if !ok || name == "" || (name == n.Name && !n.Mixed) {
+				return nil
+			}
+			if err := app.store.RenameSender(ctx, n.RoomID, n.Sender, name); err != nil {
+				return err
+			}
+			renamed = true
+			return nil
+		}()
+		if err != nil {
 			app.log.Warn().Err(err).Str("room_id", n.RoomID).Msg("failed to update sender name")
 			continue
 		}
-		updated++
+		if renamed {
+			updated++
+		}
 	}
 	if updated > 0 {
 		app.log.Info().Int("senders", updated).Msg("updated indexed sender names")

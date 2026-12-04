@@ -28,6 +28,7 @@ func (s *Store) Init(ctx context.Context) error {
 			body TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS mcp_messages_room_ts ON mcp_messages (room_id, ts)`,
+		`CREATE INDEX IF NOT EXISTS mcp_messages_room_sender ON mcp_messages (room_id, sender)`,
 		`CREATE VIRTUAL TABLE IF NOT EXISTS mcp_messages_fts USING fts5(body, sender_name, event_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2')`,
 		`CREATE TABLE IF NOT EXISTS mcp_room_activity (
 			room_id TEXT PRIMARY KEY,
@@ -161,7 +162,7 @@ func (s *Store) RenameSender(ctx context.Context, roomID, sender, name string) e
 			return nil
 		}
 		_, err = s.db.Exec(ctx, `UPDATE mcp_messages_fts SET sender_name = $3
-			WHERE event_id IN (SELECT event_id FROM mcp_messages WHERE room_id = $1 AND sender = $2)`, roomID, sender, foldText(name))
+			WHERE sender_name != $3 AND event_id IN (SELECT event_id FROM mcp_messages WHERE room_id = $1 AND sender = $2)`, roomID, sender, foldText(name))
 		return err
 	})
 }

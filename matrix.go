@@ -40,9 +40,10 @@ type App struct {
 	lastBackupFetch time.Time
 	backupStatus    string
 
-	waitMu  sync.Mutex
-	waiters map[int]*waiter
-	waitSeq int
+	waitMu   sync.Mutex
+	waiters  map[int]*waiter
+	waitSeq  int
+	senderMu sync.RWMutex
 }
 
 type waiter struct {
@@ -209,12 +210,6 @@ func (app *App) onSync(ctx context.Context, resp *mautrix.RespSync, since string
 		if room.UnreadNotifications != nil {
 			app.rooms.SetUnread(ctx, roomID, room.UnreadNotifications.NotificationCount, room.UnreadNotifications.HighlightCount)
 		}
-		for _, evt := range room.State.Events {
-			if stateAffectsRoomInfo(evt.Type) {
-				app.rooms.MarkDirty(ctx, roomID)
-				break
-			}
-		}
 	}
 	for roomID := range resp.Rooms.Leave {
 		app.rooms.Forget(roomID)
@@ -225,37 +220,71 @@ func (app *App) onSync(ctx context.Context, resp *mautrix.RespSync, since string
 	if !app.ready.Load() && app.starting.CompareAndSwap(false, true) {
 		// First sync finished: load the room list and start history indexing in the background.
 		go func() {
-			app.rooms.LoadAll(context.WithoutCancel(ctx))
+			ctx := context.WithoutCancel(ctx)
+			app.rooms.LoadAll(ctx)
 			app.ready.Store(true)
 			app.log.Info().Int("rooms", app.rooms.Count()).Msg("ready")
 			// Rooms that changed while LoadAll ran were only marked, not reloaded.
 			app.rooms.ReloadDirty(ctx)
-			go func() {
-				ctx := context.WithoutCancel(ctx)
-				app.syncSenderNames(ctx)
-				app.backfillAll(ctx)
-			}()
+			app.syncSenderNames(ctx)
+			app.backfillAll(ctx)
 		}()
 	}
 	return true
 }
 
+// memberIsAvatarOnly reports whether a live timeline m.room.member event kept
+// the same membership and display name (e.g. an avatar-only update), which
+// cannot change RoomInfo. State-section events from gappy syncs are never
+// skipped because PrevContent may reflect a collapsed intermediate event.
+func memberIsAvatarOnly(evt *event.Event) bool {
+	if evt.Mautrix.EventSource&event.SourceState != 0 || evt.Unsigned.PrevContent == nil {
+		return false
+	}
+	cur, ok := evt.Content.Parsed.(*event.MemberEventContent)
+	if !ok {
+		return false
+	}
+	_ = evt.Unsigned.PrevContent.ParseRaw(evt.Type)
+	prev, ok := evt.Unsigned.PrevContent.Parsed.(*event.MemberEventContent)
+	return ok && prev.Membership == cur.Membership && prev.Displayname == cur.Displayname
+}
+
 // onMemberChange keeps indexed sender names in line with display name changes.
 func (app *App) onMemberChange(ctx context.Context, evt *event.Event) {
+	if evt.StateKey == nil {
+		return
+	}
 	if evt.Content.Parsed == nil {
 		_ = evt.Content.ParseRaw(evt.Type)
 	}
 	content, ok := evt.Content.Parsed.(*event.MemberEventContent)
-	if !ok || content.Membership != event.MembershipJoin || content.Displayname == "" {
+	if !ok || content.Membership != event.MembershipJoin {
 		return
 	}
-	if prev := evt.Unsigned.PrevContent; prev != nil {
-		_ = prev.ParseRaw(evt.Type)
-		if p, ok := prev.Parsed.(*event.MemberEventContent); ok && p.Displayname == content.Displayname {
-			return // avatar or membership change only
+	name := content.Displayname
+	if name == "" {
+		name, _, _ = id.UserID(*evt.StateKey).Parse()
+	}
+	if evt.Mautrix.EventSource&event.SourceState == 0 && evt.Unsigned.PrevContent != nil {
+		_ = evt.Unsigned.PrevContent.ParseRaw(evt.Type)
+		if p, ok := evt.Unsigned.PrevContent.Parsed.(*event.MemberEventContent); ok && p.Membership == event.MembershipJoin {
+			prevName := p.Displayname
+			if prevName == "" {
+				prevName, _, _ = id.UserID(*evt.StateKey).Parse()
+			}
+			if prevName == name {
+				return // avatar-only or no-op profile update
+			}
 		}
 	}
-	if err := app.store.RenameSender(ctx, evt.RoomID.String(), *evt.StateKey, content.Displayname); err != nil {
+	var err error
+	func() {
+		app.senderMu.Lock()
+		defer app.senderMu.Unlock()
+		err = app.store.RenameSender(ctx, evt.RoomID.String(), *evt.StateKey, name)
+	}()
+	if err != nil {
 		app.log.Warn().Err(err).Stringer("room_id", evt.RoomID).Msg("failed to update sender name")
 	}
 }
@@ -263,9 +292,13 @@ func (app *App) onMemberChange(ctx context.Context, evt *event.Event) {
 // loadJoinedRoom adds a room joined while the server is running to the room list and indexes its history.
 func (app *App) loadJoinedRoom(ctx context.Context, roomID id.RoomID) {
 	defer app.rooms.FinishLoading(roomID)
+	app.rooms.mu.RLock()
+	startDirty := app.rooms.dirtyGen[roomID]
+	startLeave := app.rooms.leaveGen[roomID]
+	app.rooms.mu.RUnlock()
 	app.rooms.loadSem <- struct{}{}
 	defer func() { <-app.rooms.loadSem }()
-	if _, err := app.rooms.load(ctx, roomID); err != nil {
+	if _, err := app.rooms.loadAt(ctx, roomID, true, startDirty, startLeave, false); err != nil {
 		app.log.Warn().Err(err).Stringer("room_id", roomID).Msg("failed to load joined room")
 		return
 	}
@@ -281,12 +314,21 @@ func (app *App) onEvent(ctx context.Context, evt *event.Event) {
 		return
 	}
 	if evt.Type.Class == event.StateEventType || evt.StateKey != nil {
+		if evt.Type == event.StateMember {
+			if evt.Content.Parsed == nil {
+				_ = evt.Content.ParseRaw(evt.Type)
+			}
+			if !memberIsAvatarOnly(evt) {
+				app.rooms.MarkDirty(ctx, evt.RoomID)
+			}
+			// Before ready, syncSenderNames reconciles the index once after LoadAll.
+			if evt.StateKey != nil && app.ready.Load() {
+				app.onMemberChange(ctx, evt)
+			}
+			return
+		}
 		if stateAffectsRoomInfo(evt.Type) {
 			app.rooms.MarkDirty(ctx, evt.RoomID)
-		}
-		// Before ready, syncSenderNames reconciles the index once after LoadAll.
-		if evt.Type == event.StateMember && evt.StateKey != nil && app.ready.Load() {
-			app.onMemberChange(ctx, evt)
 		}
 		return
 	}
@@ -302,7 +344,20 @@ func (app *App) onEvent(ctx context.Context, evt *event.Event) {
 
 // ingest updates the search index and room activity for a timeline event.
 func (app *App) ingest(ctx context.Context, evt *event.Event) {
-	msg := app.toMessage(ctx, evt)
+	var msg *Message
+	func() {
+		app.senderMu.RLock()
+		defer app.senderMu.RUnlock()
+		msg = app.toMessage(ctx, evt)
+		if msg == nil {
+			return
+		}
+		switch msg.Kind {
+		case "redaction", "edit", "reaction", "undecryptable", "membership", "room_name", "room_topic", "deleted":
+		default:
+			_ = app.store.Index(ctx, msg)
+		}
+	}()
 	if msg == nil {
 		return
 	}
@@ -313,7 +368,6 @@ func (app *App) ingest(ctx context.Context, evt *event.Event) {
 		_ = app.store.UpdateBody(ctx, msg.Edits, msg.Body)
 	case "reaction", "undecryptable", "membership", "room_name", "room_topic", "deleted":
 	default:
-		_ = app.store.Index(ctx, msg)
 		app.rooms.Touch(ctx, evt.RoomID, msg)
 	}
 }

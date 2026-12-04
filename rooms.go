@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -45,6 +46,9 @@ type RoomCache struct {
 	act     map[id.RoomID]*activity
 	// reloading holds rooms with a queued or running background reload.
 	reloading map[id.RoomID]bool
+	dirtyGen  map[id.RoomID]uint64
+	loadedGen map[id.RoomID]uint64
+	leaveGen  map[id.RoomID]uint64
 }
 
 func NewRoomCache(app *App) *RoomCache {
@@ -56,7 +60,8 @@ func NewRoomCache(app *App) *RoomCache {
 	return &RoomCache{
 		app: app, rooms: map[id.RoomID]*RoomInfo{}, invites: map[id.RoomID]bool{},
 		loading: map[id.RoomID]bool{}, loadSem: make(chan struct{}, 4), act: act,
-		reloading: map[id.RoomID]bool{},
+		reloading: map[id.RoomID]bool{}, dirtyGen: map[id.RoomID]uint64{},
+		loadedGen: map[id.RoomID]uint64{}, leaveGen: map[id.RoomID]uint64{},
 	}
 }
 
@@ -87,7 +92,7 @@ func (rc *RoomCache) LoadAll(ctx context.Context) {
 		go func(roomID id.RoomID) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if _, err := rc.load(ctx, roomID); err != nil {
+			if _, err := rc.load(ctx, roomID, true); err != nil {
 				rc.app.log.Warn().Err(err).Stringer("room_id", roomID).Msg("failed to load room")
 			}
 		}(roomID)
@@ -95,8 +100,76 @@ func (rc *RoomCache) LoadAll(ctx context.Context) {
 	wg.Wait()
 }
 
-func (rc *RoomCache) load(ctx context.Context, roomID id.RoomID) (*RoomInfo, error) {
-	state, err := rc.app.cli.State(ctx, roomID)
+func (rc *RoomCache) fetchState(ctx context.Context, roomID id.RoomID, seedMembers bool, startDirty uint64) (mautrix.RoomStateMap, error) {
+	evts, err := rc.app.cli.StateAsArray(ctx, roomID)
+	if err != nil {
+		return nil, err
+	}
+	state := mautrix.RoomStateMap{}
+	for _, evt := range evts {
+		if evt == nil || evt.StateKey == nil {
+			continue
+		}
+		if evt.RoomID == "" {
+			evt.RoomID = roomID
+		}
+		if state[evt.Type] == nil {
+			state[evt.Type] = map[string]*event.Event{}
+		}
+		state[evt.Type][*evt.StateKey] = evt
+	}
+	if rc.app.cli.StateStore != nil {
+		// Mirror cli.State: parse non-member room state (notably m.room.encryption)
+		// before calling UpdateStateStore, so join_room -> send_message encrypts
+		// even before /sync delivers the state events.
+		if pls := state[event.StatePowerLevels][""]; pls != nil {
+			_ = pls.Content.ParseRaw(pls.Type)
+			if c, ok := pls.Content.Parsed.(*event.PowerLevelsEventContent); ok {
+				c.CreateEvent = state[event.StateCreate][""]
+			}
+		}
+		for evtType, byKey := range state {
+			if evtType == event.StateMember {
+				continue
+			}
+			for _, evt := range byKey {
+				_ = evt.Content.ParseRaw(evt.Type)
+				mautrix.UpdateStateStore(ctx, rc.app.cli.StateStore, evt)
+			}
+		}
+		if seedMembers {
+			rc.mu.RLock()
+			refreshExisting := !rc.app.ready.Load() && rc.dirtyGen[roomID] == startDirty
+			rc.mu.RUnlock()
+			rc.app.senderMu.Lock()
+			for stateKey, evt := range state[event.StateMember] {
+				uid := id.UserID(stateKey)
+				if !refreshExisting {
+					if existing, err := rc.app.cli.StateStore.TryGetMember(ctx, roomID, uid); err != nil || existing != nil {
+						continue
+					}
+				}
+				_ = evt.Content.ParseRaw(evt.Type)
+				if c, ok := evt.Content.Parsed.(*event.MemberEventContent); ok {
+					_ = rc.app.cli.StateStore.SetMember(ctx, roomID, uid, c)
+				}
+			}
+			rc.app.senderMu.Unlock()
+		}
+	}
+	return state, nil
+}
+
+func (rc *RoomCache) load(ctx context.Context, roomID id.RoomID, seedMembers bool) (*RoomInfo, error) {
+	rc.mu.RLock()
+	startDirty := rc.dirtyGen[roomID]
+	startLeave := rc.leaveGen[roomID]
+	rc.mu.RUnlock()
+	return rc.loadAt(ctx, roomID, seedMembers, startDirty, startLeave, false)
+}
+
+func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers bool, startDirty, startLeave uint64, fromWorker bool) (*RoomInfo, error) {
+	state, err := rc.fetchState(ctx, roomID, seedMembers, startDirty)
 	if err != nil {
 		return nil, err
 	}
@@ -205,15 +278,51 @@ func (rc *RoomCache) load(ctx context.Context, roomID id.RoomID) (*RoomInfo, err
 		}
 	}
 
+	var cp RoomInfo
+	startWorker := false
 	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	if old, ok := rc.rooms[roomID]; ok {
+	if rc.leaveGen[roomID] != startLeave {
+		// Left while State() was in flight; do not restore the room.
+		cp = *info
+		rc.mu.Unlock()
+		return &cp, nil
+	}
+	old, exists := rc.rooms[roomID]
+	if fromWorker && !exists {
+		cp = *info
+		rc.mu.Unlock()
+		return &cp, nil
+	}
+	if exists && startDirty < rc.loadedGen[roomID] {
+		// A newer load already published; do not overwrite it with stale state.
+		cp = *old
+		rc.mu.Unlock()
+		return &cp, nil
+	}
+	if exists {
 		info.Tags = old.Tags
+	}
+	if rc.loadedGen == nil {
+		rc.loadedGen = map[id.RoomID]uint64{}
+	}
+	rc.loadedGen[roomID] = startDirty
+	if rc.dirtyGen[roomID] != startDirty {
+		info.dirty = true
 	}
 	rc.applyActivity(info)
 	rc.rooms[roomID] = info
 	delete(rc.invites, roomID)
-	return info, nil
+	cp = *info
+	if !fromWorker && info.dirty && rc.app != nil && rc.app.ready.Load() {
+		if _, running := rc.reloading[roomID]; !running {
+			startWorker = rc.scheduleReloadLocked(roomID)
+		}
+	}
+	rc.mu.Unlock()
+	if startWorker {
+		rc.startReloadWorker(ctx, roomID)
+	}
+	return &cp, nil
 }
 
 // classifyRoom picks the kind of a non-space room from its other members.
@@ -268,11 +377,18 @@ func (rc *RoomCache) applyActivity(info *RoomInfo) {
 func (rc *RoomCache) Get(ctx context.Context, roomID id.RoomID) (*RoomInfo, error) {
 	rc.mu.RLock()
 	info, ok := rc.rooms[roomID]
-	rc.mu.RUnlock()
-	if ok && !info.dirty {
-		return info, nil
+	var cp RoomInfo
+	fresh := ok && !info.dirty
+	if fresh {
+		cp = *info
 	}
-	return rc.load(ctx, roomID)
+	startDirty := rc.dirtyGen[roomID]
+	startLeave := rc.leaveGen[roomID]
+	rc.mu.RUnlock()
+	if fresh {
+		return &cp, nil
+	}
+	return rc.loadAt(ctx, roomID, !ok, startDirty, startLeave, false)
 }
 
 // stateAffectsRoomInfo reports whether a state event type changes what load puts in RoomInfo.
@@ -289,47 +405,61 @@ func stateAffectsRoomInfo(t event.Type) bool {
 // it in the background so List (and lookups by name) show current names.
 func (rc *RoomCache) MarkDirty(ctx context.Context, roomID id.RoomID) {
 	rc.mu.Lock()
+	if rc.dirtyGen == nil {
+		rc.dirtyGen = map[id.RoomID]uint64{}
+	}
+	rc.dirtyGen[roomID]++
 	info, ok := rc.rooms[roomID]
 	if ok {
 		info.dirty = true
 	}
-	rc.mu.Unlock()
+	startWorker := false
 	if ok && rc.app != nil && rc.app.ready.Load() {
-		rc.reload(ctx, roomID)
+		startWorker = rc.scheduleReloadLocked(roomID)
+	}
+	rc.mu.Unlock()
+	if startWorker {
+		rc.startReloadWorker(ctx, roomID)
 	}
 }
 
 // ReloadDirty schedules a background reload of every dirty room, e.g. rooms
 // marked while the initial load was running.
 func (rc *RoomCache) ReloadDirty(ctx context.Context) {
-	rc.mu.RLock()
-	var dirty []id.RoomID
+	rc.mu.Lock()
+	var toStart []id.RoomID
 	for roomID, info := range rc.rooms {
-		if info.dirty {
-			dirty = append(dirty, roomID)
+		if info.dirty && rc.scheduleReloadLocked(roomID) {
+			toStart = append(toStart, roomID)
 		}
 	}
-	rc.mu.RUnlock()
-	for _, roomID := range dirty {
-		rc.reload(ctx, roomID)
+	rc.mu.Unlock()
+	for _, roomID := range toStart {
+		rc.startReloadWorker(ctx, roomID)
 	}
 }
 
-// reload refreshes a room in the background. Reloads share loadSem with rooms
-// joined at runtime, and each room has at most one reload in flight: a change
-// that arrives while it runs makes it load once more afterwards, so the last
-// change is never lost. A failed reload leaves the room dirty (Get still
-// retries it) but is not retried in the background until the room changes again.
-func (rc *RoomCache) reload(ctx context.Context, roomID id.RoomID) {
-	ctx = context.WithoutCancel(ctx)
-	rc.mu.Lock()
+// scheduleReloadLocked marks roomID as needing a background reload and reports
+// whether the caller should spawn a worker. Caller holds rc.mu.
+func (rc *RoomCache) scheduleReloadLocked(roomID id.RoomID) bool {
+	if rc.reloading == nil {
+		rc.reloading = map[id.RoomID]bool{}
+	}
 	if _, running := rc.reloading[roomID]; running {
 		rc.reloading[roomID] = true // load again when the current reload finishes
-		rc.mu.Unlock()
-		return
+		return false
 	}
 	rc.reloading[roomID] = false
-	rc.mu.Unlock()
+	return true
+}
+
+// startReloadWorker refreshes a room in the background. Reloads share loadSem
+// with rooms joined at runtime, and each room has at most one reload in flight:
+// a change that arrives while it runs makes it load once more afterwards, so the
+// last change is never lost. A failed reload leaves the room dirty (Get still
+// retries it) but is not retried in the background until the room changes again.
+func (rc *RoomCache) startReloadWorker(ctx context.Context, roomID id.RoomID) {
+	ctx = context.WithoutCancel(ctx)
 	go func() {
 		rc.loadSem <- struct{}{}
 		defer func() { <-rc.loadSem }()
@@ -342,19 +472,21 @@ func (rc *RoomCache) reload(ctx context.Context, roomID id.RoomID) {
 				rc.mu.Unlock()
 				return
 			}
+			startDirty := rc.dirtyGen[roomID]
+			startLeave := rc.leaveGen[roomID]
 			rc.reloading[roomID] = false
 			rc.mu.Unlock()
-			_, err := rc.load(ctx, roomID)
+			_, err := rc.loadAt(ctx, roomID, false, startDirty, startLeave, true)
 			if err != nil {
 				rc.app.log.Warn().Err(err).Stringer("room_id", roomID).Msg("failed to reload room")
 			}
 			rc.mu.Lock()
-			again := rc.reloading[roomID] && err == nil
+			info, ok = rc.rooms[roomID]
+			newer := rc.dirtyGen[roomID] != startDirty
+			unloaded := rc.loadedGen[roomID] < rc.dirtyGen[roomID]
+			again := ok && unloaded && (newer || (err == nil && info.dirty))
 			if again {
-				// A change arrived during the load; the stored info may predate it.
-				if info, ok := rc.rooms[roomID]; ok {
-					info.dirty = true
-				}
+				info.dirty = true
 			} else {
 				delete(rc.reloading, roomID)
 			}
@@ -369,8 +501,14 @@ func (rc *RoomCache) reload(ctx context.Context, roomID id.RoomID) {
 func (rc *RoomCache) Forget(roomID id.RoomID) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
+	if rc.leaveGen == nil {
+		rc.leaveGen = map[id.RoomID]uint64{}
+	}
+	rc.leaveGen[roomID]++
 	delete(rc.rooms, roomID)
 	delete(rc.invites, roomID)
+	delete(rc.loading, roomID)
+	delete(rc.loadedGen, roomID)
 }
 
 func (rc *RoomCache) AddInvite(roomID id.RoomID) {
@@ -491,7 +629,8 @@ func (rc *RoomCache) List() []*RoomInfo {
 	rc.mu.RLock()
 	out := make([]*RoomInfo, 0, len(rc.rooms))
 	for _, r := range rc.rooms {
-		out = append(out, r)
+		cp := *r
+		out = append(out, &cp)
 	}
 	rc.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].lastTS > out[j].lastTS })

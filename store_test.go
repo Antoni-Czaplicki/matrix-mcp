@@ -119,6 +119,9 @@ func TestRenameSender(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := s.UpdateBody(ctx, "$2", ""); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.RenameSender(ctx, "!a:x", "@wa_1:x", "Žofie Nováková"); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +136,7 @@ func TestRenameSender(t *testing.T) {
 		t.Errorf("full-text match on the new name: %d hits, want 2", len(hits))
 	}
 	if hits, _ := s.Search(ctx, SearchQuery{Text: "nick", Limit: 10}); len(hits) != 2 {
-		t.Errorf("other room must keep its names: %+v", hits)
+		t.Errorf("other room must keep its names (and edited-empty row updated): %+v", hits)
 	}
 
 	names, err := s.SenderNames(ctx)
