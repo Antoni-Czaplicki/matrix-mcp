@@ -49,6 +49,9 @@ The server needs a Matrix account, ideally on the same network as the homeserver
 | `PUBLIC_URL` | for OAuth | Public base URL, e.g. `https://matrix-mcp.example.com`. Enables OAuth for custom connectors in password mode |
 | `TZ` | | Time zone for date filters without an explicit offset, e.g. `Europe/Warsaw` |
 | `BACKFILL_PER_ROOM` | | Messages indexed per room on first start. Default 200 |
+| `EXCLUDED_ROOM_IDS` | | Comma-separated, case-sensitive Matrix room IDs starting with `!`. Empty leaves all rooms available |
+| `BRIDGE_BOT_USER_IDS` | | Additional comma-separated bot Matrix user IDs to recognize when room exclusions are configured. Invalid IDs are rejected at startup |
+| `BRIDGE_COMMAND_PREFIXES` | | Additional comma-separated, case-insensitive command prefixes to block when room exclusions are configured, such as a custom prefix that doesn't start with `!` |
 | `DATA_DIR`, `LISTEN_ADDR`, `DEVICE_NAME` | | Defaults `/data`, `:8080`, `Matrix MCP` |
 
 ```sh
@@ -122,6 +125,14 @@ printf '%s\n' \
 ```
 
 Point `DATA_DIR` at the encrypted directory and give the service user ownership of it. In the Docker image that is UID 10001, for example `chown -R 10001:10001 encrypted`. Set `DATABASE_KEY` and `DATABASE_ENCRYPTION=required` in the service environment, keep the previous `PICKLE_KEY` and Matrix login settings, and restart. Confirm the device ID and a search result through MCP. For rollback, stop the service and restore the old directory and database settings. The original database, its sidecars, `source.db` and other plaintext backups each retain their existing sensitivity and need their own retention or disposal. SQLite may create WAL sidecars when it reads the original database or opens the working copy. Keep each database and its sidecars together.
+
+### Room exclusions
+
+Set `EXCLUDED_ROOM_IDS='!private:example.org,!other:example.org'` and restart to apply the policy. Use each room's actual Matrix ID, including serverless IDs in newer room versions. Excluded rooms are omitted from MCP listings, invites, searches and waits, and the server skips indexing their history and live messages. On startup it deletes their saved messages, FTS entries, activity previews and backfill markers in one transaction. This is a logical purge of the MCP index. The Matrix state and crypto stores can retain room state, member profiles (including display names and avatars) and inbound Megolm sessions in `matrix-mcp.db`. Old database pages and backups may still hold data.
+
+With exclusions configured, `matrix_api`, `bridge_command`, `decrypt_events` and the raw-event argument to `download_media` are unavailable. Downloads from events fetched by ID in a permitted room still work. Sends, edits and file messages are blocked in rooms that contain a known bridge bot without matching bot-authored portal state. Ordinary messages are still available in bridged chat portals. Command-like bodies starting with `!` or a configured additional prefix are blocked in every room, including after a reply quote, because bridges also accept commands from rooms that only contain their ghosts. `invite_user` and `create_room` reject known bridge bots and recognized bridge ghosts such as `@whatsapp_…`, `@meta_…` or `@_discord_…`, so the MCP can't open new management rooms or ask a bridge to create new portals. Aliases in those bridge namespaces, such as `#telegram_…`, `#irc_…` or `#_discord_…`, are rejected before lookup because resolving or joining one can make a bridge create a portal. A joined room’s bridge alias works when the cached claim is unique and your homeserver lists the alias for that room. For other cases, including bridge aliases hosted on a different homeserver, use the room ID. Custom bots, ghosts and aliases with other patterns aren't recognized. List custom bot accounts in `BRIDGE_BOT_USER_IDS` and non-`!` command prefixes in `BRIDGE_COMMAND_PREFIXES` before relying on this policy. You can also add a management room ID directly to the exclusions.
+
+This is an MCP-level boundary. The Matrix device still belongs to your account and can receive room keys. A recreated bridge portal or an upgraded room gets a different room ID, so add that new ID to the list. The server logs a warning when it loads a room whose predecessor is excluded, but it doesn't exclude that room automatically.
 
 ## Connecting clients
 

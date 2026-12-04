@@ -16,25 +16,29 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix/id"
 )
 
 const version = "0.1.0"
 
 type Config struct {
-	Homeserver      string
-	UserID          string
-	Password        string
-	AccessToken     string
-	RecoveryKey     string
-	PickleKey       string
-	DBEncryption    string
-	DBKey           string
-	BearerToken     string
-	DataDir         string
-	ListenAddr      string
-	DeviceName      string
-	BackfillPerRoom int
-	PublicURL       string
+	Homeserver            string
+	UserID                string
+	Password              string
+	AccessToken           string
+	RecoveryKey           string
+	PickleKey             string
+	DBEncryption          string
+	DBKey                 string
+	BearerToken           string
+	DataDir               string
+	ListenAddr            string
+	DeviceName            string
+	BackfillPerRoom       int
+	PublicURL             string
+	ExcludedRoomIDs       roomExclusions
+	BridgeBotUserIDs      map[id.UserID]struct{}
+	BridgeCommandPrefixes []string
 }
 
 func env(key, def string) string {
@@ -59,6 +63,19 @@ func loadConfig() (Config, error) {
 		ListenAddr:   env("LISTEN_ADDR", ":8080"),
 		DeviceName:   env("DEVICE_NAME", "Matrix MCP"),
 		PublicURL:    strings.TrimRight(env("PUBLIC_URL", ""), "/"),
+	}
+	var err error
+	cfg.ExcludedRoomIDs, err = parseRoomExclusions(os.Getenv("EXCLUDED_ROOM_IDS"))
+	if err != nil {
+		return cfg, err
+	}
+	cfg.BridgeBotUserIDs, err = parseBridgeBotUserIDs(os.Getenv("BRIDGE_BOT_USER_IDS"))
+	if err != nil {
+		return cfg, err
+	}
+	cfg.BridgeCommandPrefixes, err = parseBridgeCommandPrefixes(os.Getenv("BRIDGE_COMMAND_PREFIXES"))
+	if err != nil {
+		return cfg, err
 	}
 	cfg.BackfillPerRoom, _ = strconv.Atoi(env("BACKFILL_PER_ROOM", "200"))
 	var missing []string
@@ -129,8 +146,12 @@ func main() {
 	}
 	go app.Run(ctx)
 
+	instructions := fmt.Sprintf(serverInstructions, cfg.UserID)
+	if len(cfg.ExcludedRoomIDs) == 0 {
+		instructions += "\n- Use bridge_command to talk to a bridge bot (e.g. network \"messenger\", command \"help\", \"list-logins\", \"start-chat <id>\")."
+	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "matrix-mcp", Title: "Matrix", Version: version}, &mcp.ServerOptions{
-		Instructions: fmt.Sprintf(serverInstructions, cfg.UserID),
+		Instructions: instructions,
 	})
 	registerTools(server, app)
 
@@ -173,5 +194,4 @@ const serverInstructions = `Access to the user's Matrix account (%s), including 
 - list_rooms only matches room names. To find a chat by what someone said, use search_messages.
 - Use list_rooms with awaiting_reply for chats the user has not answered yet.
 - Messages are identified by message_id; pass it to get_message_context, send_message reply_to, send_reaction, download_media.
-- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.
-- Use bridge_command to talk to a bridge bot (e.g. network "messenger", command "help", "list-logins", "start-chat <id>").`
+- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.`

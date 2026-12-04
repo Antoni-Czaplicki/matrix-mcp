@@ -40,6 +40,12 @@ func errResult(err error) (*mcp.CallToolResult, any, error) {
 
 // tool registers a handler returning (value, error); errors become tool errors visible to the model.
 func tool[In any](s *mcp.Server, app *App, t *mcp.Tool, fn func(ctx context.Context, in In) (any, error)) {
+	if len(app.cfg.ExcludedRoomIDs) > 0 {
+		switch t.Name {
+		case "bridge_command", "matrix_api", "decrypt_events":
+			return
+		}
+	}
 	mcp.AddTool(s, t, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		if !app.ready.Load() && t.Name != "status" {
 			return errResult(errors.New("the Matrix client is still starting up (initial sync); try again in a few seconds"))
@@ -165,7 +171,7 @@ type DownloadIn struct {
 	Room    string         `json:"room" jsonschema:"room ID, alias or unique part of the room name"`
 	EventID string         `json:"message_id" jsonschema:"image/video/audio/file message to download"`
 	Variant string         `json:"variant,omitempty" jsonschema:"for images: thumbnail (default, longest side 768 px, cheap) or full (original resolution)"`
-	Event   map[string]any `json:"event,omitempty" jsonschema:"optional raw event JSON to use instead of fetching message_id, e.g. the original of a deleted message from decrypt_events"`
+	Event   map[string]any `json:"event,omitempty" jsonschema:"optional raw event JSON to use instead of fetching message_id; only available without room exclusions"`
 }
 
 type DecryptIn struct {
@@ -174,7 +180,7 @@ type DecryptIn struct {
 }
 
 type JoinIn struct {
-	Room string `json:"room" jsonschema:"room ID or alias to join, or a pending invite's room ID"`
+	Room string `json:"room" jsonschema:"room ID, alias, or unique room name; use the room ID for pending invites"`
 }
 
 type InviteIn struct {
@@ -362,6 +368,11 @@ func registerTools(s *mcp.Server, app *App) {
 			raw = append(raw, resp.EventsAfter...)
 			var msgs []*Message
 			for _, evt := range raw {
+				if err := checkEventRoom(evt, room.ID); err != nil {
+					return nil, err
+				}
+			}
+			for _, evt := range raw {
 				if evt == nil {
 					continue
 				}
@@ -425,7 +436,7 @@ func registerTools(s *mcp.Server, app *App) {
 
 	tool(s, app, &mcp.Tool{Name: "send_message", Description: "Send a text message to a room. In bridged rooms this is delivered to the real person/group on Messenger, WhatsApp, etc.", Annotations: writes("Send message", false)},
 		func(ctx context.Context, in SendIn) (any, error) {
-			room, err := app.resolveRoom(ctx, in.Room)
+			room, err := app.resolveSendRoom(ctx, in.Room)
 			if err != nil {
 				return nil, err
 			}
@@ -443,6 +454,9 @@ func registerTools(s *mcp.Server, app *App) {
 				content.MsgType = event.MsgNotice
 			case "emote":
 				content.MsgType = event.MsgEmote
+			}
+			if err := app.checkBridgeCommandText(content.Body); err != nil {
+				return nil, err
 			}
 			app.addRelations(&content, room.ID, in.ReplyTo, in.ThreadRoot)
 			resp, err := app.cli.SendMessageEvent(ctx, room.ID, event.EventMessage, &content)
@@ -467,7 +481,7 @@ func registerTools(s *mcp.Server, app *App) {
 
 	tool(s, app, &mcp.Tool{Name: "edit_message", Description: "Edit a message previously sent by this account.", Annotations: writes("Edit message", false)},
 		func(ctx context.Context, in EditIn) (any, error) {
-			room, err := app.resolveRoom(ctx, in.Room)
+			room, err := app.resolveSendRoom(ctx, in.Room)
 			if err != nil {
 				return nil, err
 			}
@@ -479,6 +493,11 @@ func registerTools(s *mcp.Server, app *App) {
 			}
 			content.SetEdit(id.EventID(in.EventID))
 			content.NewContent = &newContent
+			for _, body := range []string{content.Body, newContent.Body} {
+				if err := app.checkBridgeCommandText(body); err != nil {
+					return nil, err
+				}
+			}
 			resp, err := app.cli.SendMessageEvent(ctx, room.ID, event.EventMessage, &content)
 			if err != nil {
 				return nil, err
@@ -525,7 +544,7 @@ func registerTools(s *mcp.Server, app *App) {
 
 	tool(s, app, &mcp.Tool{Name: "send_file", Description: "Send an image, video, audio or other file to a room, from a URL or base64 data. Encrypted automatically in encrypted rooms.", Annotations: writes("Send file", false)},
 		func(ctx context.Context, in SendFileIn) (any, error) {
-			room, err := app.resolveRoom(ctx, in.Room)
+			room, err := app.resolveSendRoom(ctx, in.Room)
 			if err != nil {
 				return nil, err
 			}
@@ -537,6 +556,11 @@ func registerTools(s *mcp.Server, app *App) {
 				Info: &event.FileInfo{MimeType: mime, Size: len(data)}}
 			if in.Caption != "" {
 				content.Body = in.Caption
+			}
+			for _, body := range []string{content.Body, content.FileName} {
+				if err := app.checkBridgeCommandText(body); err != nil {
+					return nil, err
+				}
 			}
 			uploadMime := mime
 			if room.Encrypted {
@@ -591,6 +615,9 @@ func registerTools(s *mcp.Server, app *App) {
 
 	tool(s, app, &mcp.Tool{Name: "download_media", Description: "Download (and decrypt) the attachment of a message. Images are returned inline so you can look at them, as a 768 px thumbnail unless variant is full; audio inline; other files as embedded resources up to 8 MB.", Annotations: readOnly("Download media")},
 		func(ctx context.Context, in DownloadIn) (any, error) {
+			if in.Event != nil && len(app.cfg.ExcludedRoomIDs) > 0 {
+				return nil, errRawEventPolicy
+			}
 			room, err := app.resolveRoom(ctx, in.Room)
 			if err != nil {
 				return nil, err
@@ -602,6 +629,9 @@ func registerTools(s *mcp.Server, app *App) {
 				evt, err = app.cli.GetEvent(ctx, room.ID, id.EventID(in.EventID))
 			}
 			if err != nil {
+				return nil, err
+			}
+			if err := checkEventRoom(evt, room.ID); err != nil {
 				return nil, err
 			}
 			evt.RoomID = room.ID
@@ -676,10 +706,22 @@ func registerTools(s *mcp.Server, app *App) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.EmbeddedResource{Resource: res}}}, nil
 		})
 
-	tool(s, app, &mcp.Tool{Name: "join_room", Description: "Join a room by ID or alias, or accept a pending invite.", Annotations: writes("Join room", false)},
+	tool(s, app, &mcp.Tool{Name: "join_room", Description: "Join a room by ID, alias or a unique room name, or accept a pending invite.", Annotations: writes("Join room", false)},
 		func(ctx context.Context, in JoinIn) (any, error) {
-			resp, err := app.cli.JoinRoom(ctx, in.Room, nil)
+			ref := strings.TrimSpace(in.Room)
+			req := &mautrix.ReqJoinRoom{}
+			if len(app.cfg.ExcludedRoomIDs) > 0 || !strings.HasPrefix(ref, "!") && !strings.HasPrefix(ref, "#") {
+				target, err := app.resolveRoomTarget(ctx, ref)
+				if err != nil {
+					return nil, err
+				}
+				ref, req.Via = target.id.String(), target.via
+			}
+			resp, err := app.cli.JoinRoom(ctx, ref, req)
 			if err != nil {
+				return nil, err
+			}
+			if err := app.cfg.ExcludedRoomIDs.check(resp.RoomID); err != nil {
 				return nil, err
 			}
 			info, _ := app.rooms.Get(ctx, resp.RoomID)
@@ -688,23 +730,22 @@ func registerTools(s *mcp.Server, app *App) {
 
 	tool(s, app, &mcp.Tool{Name: "leave_room", Description: "Leave a room or reject an invite. Leaving a bridged chat may delete it on the bridge side.", Annotations: writes("Leave room", true)},
 		func(ctx context.Context, in RoomArg) (any, error) {
-			roomID := id.RoomID(in.Room)
-			if !strings.HasPrefix(in.Room, "!") {
-				room, err := app.resolveRoom(ctx, in.Room)
-				if err != nil {
-					return nil, err
-				}
-				roomID = room.ID
-			}
-			if _, err := app.cli.LeaveRoom(ctx, roomID); err != nil {
+			target, err := app.resolveRoomTarget(ctx, in.Room)
+			if err != nil {
 				return nil, err
 			}
-			app.rooms.Forget(roomID)
-			return map[string]any{"left": roomID}, nil
+			if _, err := app.cli.LeaveRoom(ctx, target.id); err != nil {
+				return nil, err
+			}
+			app.rooms.Forget(target.id)
+			return map[string]any{"left": target.id}, nil
 		})
 
 	tool(s, app, &mcp.Tool{Name: "invite_user", Description: "Invite a Matrix user to a room.", Annotations: writes("Invite user", false)},
 		func(ctx context.Context, in InviteIn) (any, error) {
+			if err := app.checkInvitees([]id.UserID{id.UserID(in.UserID)}); err != nil {
+				return nil, err
+			}
 			room, err := app.resolveRoom(ctx, in.Room)
 			if err != nil {
 				return nil, err
@@ -743,6 +784,9 @@ func registerTools(s *mcp.Server, app *App) {
 			for _, u := range in.Invite {
 				req.Invite = append(req.Invite, id.UserID(u))
 			}
+			if err := app.checkInvitees(req.Invite); err != nil {
+				return nil, err
+			}
 			if in.Encrypted == nil || *in.Encrypted {
 				req.InitialState = append(req.InitialState, &event.Event{
 					Type:    event.StateEncryption,
@@ -751,6 +795,9 @@ func registerTools(s *mcp.Server, app *App) {
 			}
 			resp, err := app.cli.CreateRoom(ctx, req)
 			if err != nil {
+				return nil, err
+			}
+			if err := app.cfg.ExcludedRoomIDs.check(resp.RoomID); err != nil {
 				return nil, err
 			}
 			return map[string]any{"room_id": resp.RoomID}, nil

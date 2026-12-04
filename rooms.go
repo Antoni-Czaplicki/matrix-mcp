@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -32,18 +33,23 @@ type RoomInfo struct {
 	Highlights  int       `json:"mentions,omitempty"`
 	BotUser     id.UserID `json:"bridge_bot,omitempty"`
 
-	lastTS int64
-	dirty  bool
+	lastTS                   int64
+	dirty                    bool
+	joined                   bool // this account's own membership is join
+	possibleBridgeManagement bool
 }
 
 type RoomCache struct {
-	app     *App
-	mu      sync.RWMutex
-	rooms   map[id.RoomID]*RoomInfo
-	invites map[id.RoomID]bool
-	loading map[id.RoomID]bool // rooms joined while running that are being loaded
-	loadSem chan struct{}
-	act     map[id.RoomID]*activity
+	app        *App
+	exclusions roomExclusions
+	mu         sync.RWMutex
+	rooms      map[id.RoomID]*RoomInfo
+	invites    map[id.RoomID]bool
+	loading    map[id.RoomID]bool // rooms joined while running that are being loaded
+	loadSem    chan struct{}
+	act        map[id.RoomID]*activity
+	// upgradeWarned holds rooms already warned about an excluded predecessor.
+	upgradeWarned map[id.RoomID]bool
 	// reloading holds rooms with a queued or running background reload.
 	reloading map[id.RoomID]bool
 	dirtyGen  map[id.RoomID]uint64
@@ -58,7 +64,7 @@ func NewRoomCache(app *App) *RoomCache {
 		act = map[id.RoomID]*activity{}
 	}
 	return &RoomCache{
-		app: app, rooms: map[id.RoomID]*RoomInfo{}, invites: map[id.RoomID]bool{},
+		app: app, exclusions: app.cfg.ExcludedRoomIDs, rooms: map[id.RoomID]*RoomInfo{}, invites: map[id.RoomID]bool{},
 		loading: map[id.RoomID]bool{}, loadSem: make(chan struct{}, 4), act: act,
 		reloading: map[id.RoomID]bool{}, dirtyGen: map[id.RoomID]uint64{},
 		loadedGen: map[id.RoomID]uint64{}, leaveGen: map[id.RoomID]uint64{},
@@ -66,9 +72,10 @@ func NewRoomCache(app *App) *RoomCache {
 }
 
 func networkOf(userID id.UserID) (network string, isBot bool) {
-	localpart, _, _ := userID.Parse()
+	localpart := bridgeLocalpart(userID)
 	for _, n := range knownNetworks {
-		if localpart == n+"bot" {
+		// matrix-appservice-discord uses @_discord_bot and @_discord_<id>.
+		if localpart == n+"bot" || localpart == n+"_bot" {
 			return n, true
 		}
 		if strings.HasPrefix(localpart, n+"_") {
@@ -76,6 +83,12 @@ func networkOf(userID id.UserID) (network string, isBot bool) {
 		}
 	}
 	return "", false
+}
+
+// bridgeLocalpart normalizes a user ID's localpart for bridge namespace matching.
+func bridgeLocalpart(userID id.UserID) string {
+	localpart, _, _ := userID.Parse()
+	return strings.TrimLeft(strings.ToLower(localpart), "_")
 }
 
 func (rc *RoomCache) LoadAll(ctx context.Context) {
@@ -87,6 +100,9 @@ func (rc *RoomCache) LoadAll(ctx context.Context) {
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for _, roomID := range resp.JoinedRooms {
+		if rc.exclusions.contains(roomID) {
+			continue
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(roomID id.RoomID) {
@@ -174,115 +190,21 @@ func (rc *RoomCache) load(ctx context.Context, roomID id.RoomID, seedMembers boo
 }
 
 func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers bool, startDirty, startLeave uint64, fromWorker bool) (*RoomInfo, error) {
+	if err := rc.exclusions.check(roomID); err != nil {
+		return nil, err
+	}
 	state, err := rc.fetchState(ctx, roomID, seedMembers, startDirty)
 	if err != nil {
 		return nil, err
 	}
-	me := rc.app.cli.UserID
-	info := &RoomInfo{ID: roomID}
-	get := func(t event.Type) *event.Event {
-		if m, ok := state[t]; ok {
-			return m[""]
-		}
-		return nil
-	}
-	parse := func(evt *event.Event) {
-		if evt != nil {
-			_ = evt.Content.ParseRaw(evt.Type)
+	info := rc.roomInfo(roomID, state)
+	if create := state[event.StateCreate][""]; create != nil {
+		if c, ok := create.Content.Parsed.(*event.CreateEventContent); ok && rc.exclusions.contains(c.GetPredecessor().RoomID) && rc.markUpgradeWarned(roomID) {
+			// The policy only covers listed IDs; a replacement room must be added explicitly.
+			rc.app.log.Warn().Stringer("room_id", roomID).Stringer("predecessor", c.GetPredecessor().RoomID).
+				Msg("room upgraded from an excluded room is not excluded; add its ID to EXCLUDED_ROOM_IDS")
 		}
 	}
-	if evt := get(event.StateRoomName); evt != nil {
-		parse(evt)
-		if c, ok := evt.Content.Parsed.(*event.RoomNameEventContent); ok {
-			info.Name = c.Name
-		}
-	}
-	if evt := get(event.StateTopic); evt != nil {
-		parse(evt)
-		if c, ok := evt.Content.Parsed.(*event.TopicEventContent); ok {
-			info.Topic = c.Topic
-		}
-	}
-	if evt := get(event.StateCanonicalAlias); evt != nil {
-		parse(evt)
-		if c, ok := evt.Content.Parsed.(*event.CanonicalAliasEventContent); ok {
-			info.Alias = c.Alias.String()
-		}
-	}
-	info.Encrypted = get(event.StateEncryption) != nil
-	if evt := get(event.StateCreate); evt != nil {
-		parse(evt)
-		if c, ok := evt.Content.Parsed.(*event.CreateEventContent); ok && c.Type == event.RoomTypeSpace {
-			info.Kind = "space"
-		}
-	}
-	// Portal rooms carry bridge state; a bridge bot's management room does not.
-	portal := false
-	for _, bt := range []event.Type{event.StateBridge, event.StateHalfShotBridge} {
-		for _, evt := range state[bt] {
-			portal = true
-			parse(evt)
-			if c, ok := evt.Content.Parsed.(*event.BridgeEventContent); ok && c.Protocol.ID != "" {
-				info.Network = normalizeNetwork(c.Protocol.ID)
-			}
-		}
-	}
-	var others []id.UserID
-	for stateKey, evt := range state[event.StateMember] {
-		parse(evt)
-		c, ok := evt.Content.Parsed.(*event.MemberEventContent)
-		if !ok || (c.Membership != event.MembershipJoin && c.Membership != event.MembershipInvite) {
-			continue
-		}
-		info.Members++
-		uid := id.UserID(stateKey)
-		if uid != me {
-			others = append(others, uid)
-		}
-	}
-	var bot id.UserID
-	ghosts := 0
-	for _, uid := range others {
-		n, isBot := networkOf(uid)
-		if n != "" && info.Network == "" {
-			info.Network = n
-		}
-		if isBot {
-			bot = uid
-		} else if n != "" {
-			ghosts++
-		}
-	}
-	if info.Kind == "" {
-		info.Kind = classifyRoom(len(others), bot != "", ghosts, portal)
-		if info.Kind == "bridge_bot" {
-			info.BotUser = bot
-		}
-	}
-	if info.Name == "" {
-		var names []string
-		for _, uid := range others {
-			if uid == bot && info.Kind != "bridge_bot" {
-				continue
-			}
-			if evt := state[event.StateMember][uid.String()]; evt != nil {
-				if c, ok := evt.Content.Parsed.(*event.MemberEventContent); ok && c.Displayname != "" {
-					names = append(names, c.Displayname)
-					continue
-				}
-			}
-			names = append(names, uid.String())
-		}
-		sort.Strings(names)
-		if len(names) > 4 {
-			names = append(names[:4], fmt.Sprintf("and %d others", len(names)-4))
-		}
-		info.Name = strings.Join(names, ", ")
-		if info.Name == "" {
-			info.Name = roomID.String()
-		}
-	}
-
 	var cp RoomInfo
 	startWorker := false
 	rc.mu.Lock()
@@ -328,6 +250,141 @@ func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers b
 		rc.startReloadWorker(ctx, roomID)
 	}
 	return &cp, nil
+}
+
+// markUpgradeWarned reports whether this is the first warning for roomID.
+func (rc *RoomCache) markUpgradeWarned(roomID id.RoomID) bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.upgradeWarned[roomID] {
+		return false
+	}
+	if rc.upgradeWarned == nil {
+		rc.upgradeWarned = map[id.RoomID]bool{}
+	}
+	rc.upgradeWarned[roomID] = true
+	return true
+}
+
+func (rc *RoomCache) roomInfo(roomID id.RoomID, state mautrix.RoomStateMap) *RoomInfo {
+	me := rc.app.cli.UserID
+	info := &RoomInfo{ID: roomID}
+	get := func(t event.Type) *event.Event {
+		if m, ok := state[t]; ok {
+			return m[""]
+		}
+		return nil
+	}
+	parse := func(evt *event.Event) {
+		if evt != nil {
+			_ = evt.Content.ParseRaw(evt.Type)
+		}
+	}
+	if evt := get(event.StateRoomName); evt != nil {
+		parse(evt)
+		if c, ok := evt.Content.Parsed.(*event.RoomNameEventContent); ok {
+			info.Name = c.Name
+		}
+	}
+	if evt := get(event.StateTopic); evt != nil {
+		parse(evt)
+		if c, ok := evt.Content.Parsed.(*event.TopicEventContent); ok {
+			info.Topic = c.Topic
+		}
+	}
+	if evt := get(event.StateCanonicalAlias); evt != nil {
+		parse(evt)
+		if c, ok := evt.Content.Parsed.(*event.CanonicalAliasEventContent); ok {
+			info.Alias = c.Alias.String()
+		}
+	}
+	info.Encrypted = get(event.StateEncryption) != nil
+	if evt := get(event.StateCreate); evt != nil {
+		parse(evt)
+		if c, ok := evt.Content.Parsed.(*event.CreateEventContent); ok && c.Type == event.RoomTypeSpace {
+			info.Kind = "space"
+		}
+	}
+	// Portal rooms carry bridge state; a bridge bot's management room does not.
+	portal := false
+	portalBots := make(map[id.UserID]bool)
+	for _, bt := range []event.Type{event.StateBridge, event.StateHalfShotBridge} {
+		for _, evt := range state[bt] {
+			portal = true
+			parse(evt)
+			if c, ok := evt.Content.Parsed.(*event.BridgeEventContent); ok {
+				if c.Protocol.ID != "" {
+					info.Network = normalizeNetwork(c.Protocol.ID)
+				}
+				if c.Channel.ID != "" && c.BridgeBot != "" && evt.Sender == c.BridgeBot {
+					portalBots[c.BridgeBot] = true
+				}
+			}
+		}
+	}
+	var others []id.UserID
+	for stateKey, evt := range state[event.StateMember] {
+		parse(evt)
+		c, ok := evt.Content.Parsed.(*event.MemberEventContent)
+		if !ok || (c.Membership != event.MembershipJoin && c.Membership != event.MembershipInvite) {
+			continue
+		}
+		info.Members++
+		uid := id.UserID(stateKey)
+		if uid == me && c.Membership == event.MembershipJoin {
+			info.joined = true
+		}
+		if uid != me {
+			others = append(others, uid)
+		}
+	}
+	var bot id.UserID
+	ghosts := 0
+	for _, uid := range others {
+		if rc.app.isBridgeBot(uid) && !portalBots[uid] {
+			info.possibleBridgeManagement = true
+		}
+		n, isBot := networkOf(uid)
+		if n != "" && info.Network == "" {
+			info.Network = n
+		}
+		if isBot {
+			bot = uid
+		} else if n != "" {
+			ghosts++
+		}
+	}
+	if info.Kind == "" {
+		info.Kind = classifyRoom(len(others), bot != "", ghosts, portal)
+		if info.Kind == "bridge_bot" {
+			info.BotUser = bot
+		}
+	}
+	if info.Name == "" {
+		var names []string
+		for _, uid := range others {
+			if uid == bot && info.Kind != "bridge_bot" {
+				continue
+			}
+			if evt := state[event.StateMember][uid.String()]; evt != nil {
+				if c, ok := evt.Content.Parsed.(*event.MemberEventContent); ok && c.Displayname != "" {
+					names = append(names, c.Displayname)
+					continue
+				}
+			}
+			names = append(names, uid.String())
+		}
+		sort.Strings(names)
+		if len(names) > 4 {
+			names = append(names[:4], fmt.Sprintf("and %d others", len(names)-4))
+		}
+		info.Name = strings.Join(names, ", ")
+		if info.Name == "" {
+			info.Name = roomID.String()
+		}
+	}
+
+	return info
 }
 
 // classifyRoom picks the kind of a non-space room from its other members.
@@ -380,6 +437,9 @@ func (rc *RoomCache) applyActivity(info *RoomInfo) {
 }
 
 func (rc *RoomCache) Get(ctx context.Context, roomID id.RoomID) (*RoomInfo, error) {
+	if err := rc.exclusions.check(roomID); err != nil {
+		return nil, err
+	}
 	rc.mu.RLock()
 	info, ok := rc.rooms[roomID]
 	var cp RoomInfo
@@ -517,6 +577,9 @@ func (rc *RoomCache) Forget(roomID id.RoomID) {
 }
 
 func (rc *RoomCache) AddInvite(roomID id.RoomID) {
+	if rc.exclusions.contains(roomID) {
+		return
+	}
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	if _, joined := rc.rooms[roomID]; !joined {
@@ -529,6 +592,9 @@ func (rc *RoomCache) AddInvite(roomID id.RoomID) {
 // must then call FinishLoading. With loadNew false (during startup, when LoadAll covers every
 // joined room) it only clears the invite.
 func (rc *RoomCache) NoteJoined(roomID id.RoomID, loadNew bool) bool {
+	if rc.exclusions.contains(roomID) {
+		return false
+	}
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	delete(rc.invites, roomID)
@@ -551,7 +617,9 @@ func (rc *RoomCache) Invites() []id.RoomID {
 	defer rc.mu.RUnlock()
 	out := make([]id.RoomID, 0, len(rc.invites))
 	for r := range rc.invites {
-		out = append(out, r)
+		if !rc.exclusions.contains(r) {
+			out = append(out, r)
+		}
 	}
 	return out
 }
@@ -572,6 +640,9 @@ func (rc *RoomCache) activityFor(roomID id.RoomID) *activity {
 }
 
 func (rc *RoomCache) SetUnread(ctx context.Context, roomID id.RoomID, unread, highlights int) {
+	if rc.exclusions.contains(roomID) {
+		return
+	}
 	rc.mu.Lock()
 	a := rc.activityFor(roomID)
 	a.Unread, a.Highlights = unread, highlights
@@ -584,6 +655,9 @@ func (rc *RoomCache) SetUnread(ctx context.Context, roomID id.RoomID, unread, hi
 }
 
 func (rc *RoomCache) Touch(ctx context.Context, roomID id.RoomID, m *Message) {
+	if rc.exclusions.contains(roomID) {
+		return
+	}
 	rc.mu.Lock()
 	a := rc.activityFor(roomID)
 	if m.TS <= a.TS {
@@ -634,6 +708,9 @@ func (rc *RoomCache) List() []*RoomInfo {
 	rc.mu.RLock()
 	out := make([]*RoomInfo, 0, len(rc.rooms))
 	for _, r := range rc.rooms {
+		if rc.exclusions.contains(r.ID) {
+			continue
+		}
 		cp := *r
 		out = append(out, &cp)
 	}
@@ -642,21 +719,62 @@ func (rc *RoomCache) List() []*RoomInfo {
 	return out
 }
 
-// Resolve accepts a room ID, an alias or a unique (case-insensitive) part of a room name.
+type roomTarget struct {
+	id  id.RoomID
+	via []string
+}
+
 func (app *App) resolveRoom(ctx context.Context, ref string) (*RoomInfo, error) {
+	target, err := app.resolveRoomTarget(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return app.rooms.Get(ctx, target.id)
+}
+
+// resolveRoomTarget resolves aliases before any room-scoped action. The join tool
+// also uses the returned servers to route a federated join to the resolved ID.
+func (app *App) resolveRoomTarget(ctx context.Context, ref string) (roomTarget, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return nil, fmt.Errorf("room is required")
+		return roomTarget{}, fmt.Errorf("room is required")
 	}
 	if strings.HasPrefix(ref, "!") {
-		return app.rooms.Get(ctx, id.RoomID(ref))
+		roomID := id.RoomID(ref)
+		return roomTarget{id: roomID}, app.cfg.ExcludedRoomIDs.check(roomID)
 	}
 	if strings.HasPrefix(ref, "#") {
+		if err := app.checkRoomAlias(id.RoomAlias(ref)); err != nil {
+			// Use the cache only to find a candidate. The room's alias list
+			// confirms the mapping without resolving a portal-creating alias.
+			var claims []id.RoomID
+			for _, r := range app.rooms.List() {
+				if r.joined && r.Alias == ref {
+					claims = append(claims, r.ID)
+				}
+			}
+			switch len(claims) {
+			case 0:
+				return roomTarget{}, err
+			case 1:
+				roomID := claims[0]
+				if err := app.cfg.ExcludedRoomIDs.check(roomID); err != nil {
+					return roomTarget{}, err
+				}
+				aliases, listErr := app.cli.GetAliases(ctx, roomID)
+				if listErr != nil || aliases == nil || !slices.Contains(aliases.Aliases, id.RoomAlias(ref)) {
+					return roomTarget{}, err
+				}
+				return roomTarget{id: roomID}, nil
+			default:
+				return roomTarget{}, fmt.Errorf("%d joined rooms claim alias %s; pass the room ID instead", len(claims), ref)
+			}
+		}
 		resp, err := app.cli.ResolveAlias(ctx, id.RoomAlias(ref))
 		if err != nil {
-			return nil, fmt.Errorf("resolve alias: %w", err)
+			return roomTarget{}, fmt.Errorf("resolve alias: %w", err)
 		}
-		return app.rooms.Get(ctx, resp.RoomID)
+		return roomTarget{id: resp.RoomID, via: resp.Servers}, app.cfg.ExcludedRoomIDs.check(resp.RoomID)
 	}
 	needle := strings.ToLower(ref)
 	var exact, partial []*RoomInfo
@@ -674,9 +792,9 @@ func (app *App) resolveRoom(ctx context.Context, ref string) (*RoomInfo, error) 
 	}
 	switch len(matches) {
 	case 0:
-		return nil, fmt.Errorf("no room matches %q; use list_rooms to find it", ref)
+		return roomTarget{}, fmt.Errorf("no room matches %q; use list_rooms to find it", ref)
 	case 1:
-		return app.rooms.Get(ctx, matches[0].ID)
+		return roomTarget{id: matches[0].ID}, app.cfg.ExcludedRoomIDs.check(matches[0].ID)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%q matches %d rooms, pass a room_id instead:", ref, len(matches))
@@ -687,5 +805,5 @@ func (app *App) resolveRoom(ctx context.Context, ref string) (*RoomInfo, error) 
 		}
 		fmt.Fprintf(&b, "\n- %s (%s, %s) %s", r.Name, r.Kind, r.Network, r.ID)
 	}
-	return nil, fmt.Errorf("%s", b.String())
+	return roomTarget{}, fmt.Errorf("%s", b.String())
 }
