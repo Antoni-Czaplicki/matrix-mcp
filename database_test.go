@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -51,11 +53,15 @@ func TestDatabaseEncryptionRejectsSQLiteWithoutCipher(t *testing.T) {
 	if !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}
-	db, err := openDatabase(ctx, Config{DataDir: t.TempDir(), DBKey: testDatabaseKey})
+	dir := t.TempDir()
+	db, err := openDatabase(ctx, Config{DataDir: dir, DBKey: testDatabaseKey})
 	if !errors.Is(err, errNoSQLCipher) {
 		if db != nil {
 			_ = db.Close()
 		}
 		t.Fatalf("opening without SQLCipher = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "matrix-mcp.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("database should not have been created by plain SQLite: %v", err)
 	}
 }

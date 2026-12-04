@@ -54,6 +54,9 @@ func openDatabase(ctx context.Context, cfg Config) (*dbutil.Database, error) {
 	if cfg.DBKey == "" {
 		db, err = dbutil.NewWithDialect(dsn.String(), "sqlite3-fk-wal")
 	} else {
+		if err := checkSQLCipherSupport(ctx); err != nil {
+			return nil, err
+		}
 		// SQLCipher applies the URI key in sqlite3_open_v2, before go-sqlite3
 		// issues its first schema-reading pragma. ConnectHook alone is too late.
 		query := dsn.Query()
@@ -81,7 +84,32 @@ func openDatabase(ctx context.Context, cfg Config) (*dbutil.Database, error) {
 }
 
 var errNoSQLCipher = errors.New("database encryption requires a SQLCipher-backed build with an active key")
-var errNoFTS5 = errors.New("SQLCipher was built without SQLite FTS5 support")
+
+func checkSQLCipherSupport(ctx context.Context) error {
+	// Probe the build before passing the real file to the driver. Plain SQLite
+	// accepts unknown URI parameters and could otherwise open an unkeyed file.
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var version string
+	err = db.QueryRowContext(ctx, "PRAGMA cipher_version").Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && version == "" {
+		return errNoSQLCipher
+	}
+	if err != nil {
+		return err
+	}
+	var fts5 bool
+	if err := db.QueryRowContext(ctx, "SELECT sqlite_compileoption_used('ENABLE_FTS5')").Scan(&fts5); err != nil {
+		return err
+	}
+	if !fts5 {
+		return errors.New("SQLCipher was built without SQLite FTS5 support")
+	}
+	return nil
+}
 
 type cipherConnector struct {
 	dsn    string
@@ -90,7 +118,7 @@ type cipherConnector struct {
 
 func (c *cipherConnector) Connect(context.Context) (driver.Conn, error) {
 	conn, err := c.driver.Open(c.dsn)
-	if err == nil || errors.Is(err, errNoSQLCipher) || errors.Is(err, errNoFTS5) {
+	if err == nil || errors.Is(err, errNoSQLCipher) {
 		return conn, err
 	}
 	// The driver receives a secret-bearing URI. Report a safe error even
@@ -123,18 +151,6 @@ func checkCipherConnection(conn *sqlite3.SQLiteConn) error {
 	}
 	if err != nil {
 		return err
-	}
-	fts, err := conn.Query("SELECT sqlite_compileoption_used('ENABLE_FTS5')", nil)
-	if err != nil {
-		return err
-	}
-	err = fts.Next(row[:])
-	_ = fts.Close()
-	if err != nil {
-		return err
-	}
-	if row[0] != int64(1) {
-		return errNoFTS5
 	}
 	for _, pragma := range []string{
 		"PRAGMA foreign_keys = ON",
