@@ -69,13 +69,13 @@ Use a long-lived token or replace it before expiry and restart the MCP server. L
 
 ### Encrypted storage
 
-The Docker image supports SQLCipher with FTS5. For a fresh encrypted database, set `DATABASE_ENCRYPTION=required` and supply a stable `DATABASE_KEY` generated once with `openssl rand -hex 32`. Store both keys in your secret manager. SQLCipher encrypts `matrix-mcp.db` and its WAL, including device state, decrypted messages, the search index and room previews. Use the same keys after restart. A source build with bundled SQLite supports plaintext storage and rejects encryption settings.
+The Docker image links a pinned SQLCipher release (4.21.0, based on SQLite 3.54.1) with FTS5, and uses it for plaintext and encrypted databases alike. For a fresh encrypted database, set `DATABASE_ENCRYPTION=required` and supply a stable `DATABASE_KEY` generated once with `openssl rand -hex 32`. Store both keys in your secret manager. SQLCipher encrypts `matrix-mcp.db` and its WAL, including device state, decrypted messages, the search index and room previews. Use the same keys after restart. The server opens databases in the SQLCipher 4 format, so a later SQLCipher release with different defaults still reads them. A source build with bundled SQLite supports plaintext storage and rejects encryption settings.
 
 #### Migrating an existing plaintext database
 
-Stop matrix-mcp and keep its existing data directory for rollback. Use a protected, empty working directory and SQLite and SQLCipher CLIs with FTS5 enabled. The export puts the encrypted database in a separate directory. Keep `PICKLE_KEY` and the Matrix login settings from the source installation.
+Stop matrix-mcp, wait for it to exit cleanly and keep its existing data directory for rollback. A clean shutdown checkpoints the WAL, so no `matrix-mcp.db-wal` file is left behind. If one remains after a crash, start and stop matrix-mcp once more before the backup. Use a protected, empty working directory and SQLite and SQLCipher CLIs with FTS5 enabled. The export puts the encrypted database in a separate directory. Keep `PICKLE_KEY` and the Matrix login settings from the source installation.
 
-In the working directory, with `DATABASE_KEY` loaded from your secret manager, run the following in a fresh shell. Replace `/path/to/data` with the original data directory.
+In the working directory, with `DATABASE_KEY` loaded from your secret manager, run the following in a fresh shell. `-init /dev/null` skips any `~/.sqliterc` or SQLCipher init file, which could otherwise turn on `.echo` and print the key. Replace `/path/to/data` with the original data directory.
 
 ```sh
 set -eu
@@ -89,7 +89,8 @@ mkdir encrypted
 sqlite3 -batch -bail -readonly /path/to/data/matrix-mcp.db '.backup source.db'
 user_version=$(sqlite3 -batch -bail -readonly source.db 'PRAGMA user_version;')
 
-sqlcipher -batch -bail source.db <<SQL
+sqlcipher -init /dev/null -batch -bail source.db <<SQL
+PRAGMA cipher_default_compatibility = 4;
 ATTACH DATABASE 'encrypted/matrix-mcp.db' AS encrypted KEY "x'$DATABASE_KEY'";
 SELECT sqlcipher_export('encrypted');
 PRAGMA encrypted.user_version = $user_version;
@@ -108,14 +109,15 @@ SELECT count(*) FROM mcp_messages;
 SELECT count(*) FROM mcp_messages_fts;"
 
 sqlite3 -batch -bail -readonly source.db "$checks"
-sqlcipher -batch -bail encrypted/matrix-mcp.db <<SQL
+sqlcipher -init /dev/null -batch -bail encrypted/matrix-mcp.db <<SQL
 PRAGMA key = "x'$DATABASE_KEY'";
+PRAGMA cipher_compatibility = 4;
 $checks
 SELECT count(*) FROM mcp_messages_fts WHERE mcp_messages_fts MATCH 'searchterm';
 SQL
 ```
 
-Point `DATA_DIR` at the encrypted directory, ensure the service user can read and write it, set `DATABASE_ENCRYPTION=required`, and restart. Confirm the device ID and a search result through MCP. For rollback, stop the service and restore the old directory and database settings. The original database, its sidecars, `source.db` and other plaintext backups each retain their existing sensitivity and need their own retention or disposal.
+Point `DATA_DIR` at the encrypted directory and give the service user ownership of it. In the Docker image that is UID 10001, for example `chown -R 10001:10001 encrypted`. Set `DATABASE_KEY` and `DATABASE_ENCRYPTION=required` in the service environment, keep the previous `PICKLE_KEY` and Matrix login settings, and restart. Confirm the device ID and a search result through MCP. For rollback, stop the service and restore the old directory and database settings. The original database, its sidecars, `source.db` and other plaintext backups each retain their existing sensitivity and need their own retention or disposal.
 
 ## Connecting clients
 
@@ -145,7 +147,7 @@ Only the account the server runs as can sign in. The password is checked by logg
 ```sh
 CGO_ENABLED=1 go build -tags "goolm sqlite_fts5" .
 CGO_ENABLED=1 go test -tags "goolm sqlite_fts5" ./...
-# Exercise encrypted FTS5 with the same SQLCipher library as the runtime image.
+# Vet and test encrypted FTS5 against the SQLCipher library linked into the image.
 docker build --target test .
 ```
 

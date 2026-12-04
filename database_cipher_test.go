@@ -5,18 +5,23 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rs/zerolog"
 )
 
 func TestEncryptedDatabase(t *testing.T) {
 	ctx := context.Background()
 	cfg := Config{DataDir: t.TempDir(), DBEncryption: "required", DBKey: testDatabaseKey}
-	db, err := openDatabase(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
+	db, fresh, err := openDatabase(ctx, cfg)
+	if err != nil || !fresh {
+		t.Fatalf("new encrypted database: fresh=%v err=%v", fresh, err)
 	}
 	defer db.Close()
 	store := &Store{db: db}
@@ -59,8 +64,13 @@ func TestEncryptedDatabase(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(data) == 0 || bytes.Contains(data, []byte(marker)) || bytes.HasPrefix(data, []byte("SQLite format 3\x00")) {
-			t.Fatalf("invalid encrypted file matrix-mcp.db%s", suffix)
+		// WAL files have their own header, so the marker check is what shows
+		// that WAL frames are encrypted.
+		if len(data) == 0 || bytes.Contains(data, []byte(marker)) {
+			t.Fatalf("matrix-mcp.db%s is empty or contains plaintext", suffix)
+		}
+		if suffix == "" && bytes.HasPrefix(data, []byte("SQLite format 3\x00")) {
+			t.Fatal("matrix-mcp.db has a plaintext SQLite header")
 		}
 	}
 	_ = first.Close()
@@ -68,9 +78,9 @@ func TestEncryptedDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err = openDatabase(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
+	db, fresh, err = openDatabase(ctx, cfg)
+	if err != nil || fresh {
+		t.Fatalf("reopening encrypted database: fresh=%v err=%v", fresh, err)
 	}
 	defer db.Close()
 	store = &Store{db: db}
@@ -99,12 +109,15 @@ func TestEncryptedDatabase(t *testing.T) {
 func TestEncryptedDatabaseRejectsPlaintext(t *testing.T) {
 	ctx := context.Background()
 	cfg := Config{DataDir: t.TempDir()}
-	db, err := openDatabase(ctx, cfg)
+	db, _, err := openDatabase(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	store := &Store{db: db}
 	if err := store.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetKV(ctx, "test_marker", "plaintext-kept"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -114,19 +127,105 @@ func TestEncryptedDatabaseRejectsPlaintext(t *testing.T) {
 	cfg.DBKey = testDatabaseKey
 	assertDatabaseOpenFails(t, cfg, "migrate a plaintext database first")
 	cfg.DBKey = ""
-	db, err = openDatabase(ctx, cfg)
+	db, _, err = openDatabase(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := (&Store{db: db}).GetKV(ctx, "schema_version"); err != nil {
+	if got, err := (&Store{db: db}).GetKV(ctx, "test_marker"); err != nil || got != "plaintext-kept" {
+		t.Fatalf("plaintext database after rejected encrypted open: %q, %v", got, err)
+	}
+}
+
+// TestEncryptedDatabasePinsCompatibility changes SQLCipher's process-wide
+// defaults to the version 3 format and checks that matrix-mcp still creates
+// and reads version 4 databases.
+func TestEncryptedDatabasePinsCompatibility(t *testing.T) {
+	ctx := context.Background()
+	setDefault := func(version int) {
+		t.Helper()
+		raw, err := sql.Open("sqlite3", ":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if _, err := raw.ExecContext(ctx, fmt.Sprintf("PRAGMA cipher_default_compatibility = %d", version)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { setDefault(4) })
+	cfg := Config{DataDir: t.TempDir(), DBKey: testDatabaseKey}
+
+	setDefault(3)
+	db, _, err := openDatabase(ctx, cfg)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := (&Store{db: db}).Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	setDefault(4)
+	path, err := filepath.Abs(filepath.Join(cfg.DataDir, "matrix-mcp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite3", sqliteFileURI(path, url.Values{"key": {"x'" + testDatabaseKey + "'"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var count int
+	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM mcp_kv").Scan(&count); err != nil {
+		t.Fatalf("database created under version 3 defaults is not a SQLCipher 4 database: %v", err)
+	}
+	_ = raw.Close()
+
+	setDefault(3)
+	db, _, err = openDatabase(ctx, cfg)
+	if err != nil {
+		t.Fatalf("reopening under version 3 defaults: %v", err)
+	}
+	_ = db.Close()
+}
+
+func TestNewAppWithEncryptedDatabase(t *testing.T) {
+	const user, device = "@bot:example.test", "MCPDEVICE"
+	server, _ := newFakeHomeserver(t, user, device)
+	cfg := Config{
+		Homeserver: server.URL, UserID: user, AccessToken: "test-session", PickleKey: "test-pickle",
+		DBEncryption: "required", DBKey: testDatabaseKey,
+		DataDir: filepath.Join(t.TempDir(), "with?query#fragment%25"),
+	}
+	for range 2 {
+		app, err := NewApp(t.Context(), cfg, zerolog.Nop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stored string
+		if err := app.db.QueryRow(t.Context(), "SELECT device_id FROM crypto_account").Scan(&stored); err != nil || stored != device {
+			t.Fatalf("crypto account in encrypted database: %q, %v", stored, err)
+		}
+		app.Close()
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.DataDir, "matrix-mcp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.HasPrefix(data, []byte("SQLite format 3\x00")) || bytes.Contains(data, []byte(device)) {
+		t.Fatal("crypto store was written in plaintext")
+	}
+	cfg.DBKey, cfg.DBEncryption = "", ""
+	if app, err := NewApp(t.Context(), cfg, zerolog.Nop()); err == nil {
+		app.Close()
+		t.Fatal("encrypted database opened without DATABASE_KEY")
 	}
 }
 
 func assertDatabaseOpenFails(t *testing.T, cfg Config, wantError string) {
 	t.Helper()
-	db, err := openDatabase(context.Background(), cfg)
+	db, _, err := openDatabase(context.Background(), cfg)
 	if db != nil {
 		_ = db.Close()
 	}

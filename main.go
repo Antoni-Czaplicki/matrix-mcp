@@ -76,6 +76,9 @@ func loadConfig() (Config, error) {
 	if (cfg.Password == "") == (cfg.AccessToken == "") {
 		return cfg, errors.New("set exactly one of MATRIX_PASSWORD or MATRIX_ACCESS_TOKEN")
 	}
+	if err := validateDatabaseKey(cfg.DBEncryption, cfg.DBKey, cfg.PickleKey); err != nil {
+		return cfg, err
+	}
 	if len(cfg.BearerToken) < 32 {
 		return cfg, errors.New("MCP_BEARER_TOKEN must be at least 32 characters")
 	}

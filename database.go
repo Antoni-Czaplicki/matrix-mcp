@@ -10,10 +10,11 @@ import (
 	"io"
 	"net/url"
 	"path/filepath"
+	"strings"
 
 	"github.com/mattn/go-sqlite3"
 	"go.mau.fi/util/dbutil"
-	_ "go.mau.fi/util/dbutil/litestream"
+	"go.mau.fi/util/dbutil/litestream"
 )
 
 func validateDatabaseKey(mode, key, pickleKey string) error {
@@ -35,35 +36,42 @@ func validateDatabaseKey(mode, key, pickleKey string) error {
 	if _, err := hex.DecodeString(key); err != nil {
 		return errors.New("DATABASE_KEY must contain exactly 64 hexadecimal characters")
 	}
-	if key == pickleKey {
+	// Hex is case-insensitive, so differently cased copies are the same key.
+	if strings.EqualFold(key, pickleKey) {
 		return errors.New("DATABASE_KEY and PICKLE_KEY must be different")
 	}
 	return nil
 }
 
-func openDatabase(ctx context.Context, cfg Config) (*dbutil.Database, error) {
+// sqliteFileURI keeps the "file:" + path form. A file:// URL would treat a
+// Windows drive letter as an authority and SQLite would reject it.
+func sqliteFileURI(path string, query url.Values) string {
+	return "file:" + (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath() + "?" + query.Encode()
+}
+
+// openDatabase opens matrix-mcp.db and reports whether it was empty, so the
+// caller can tell a new store from one left behind by a failed start.
+func openDatabase(ctx context.Context, cfg Config) (_ *dbutil.Database, fresh bool, err error) {
 	if err := validateDatabaseKey(cfg.DBEncryption, cfg.DBKey, cfg.PickleKey); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	path, err := filepath.Abs(filepath.Join(cfg.DataDir, "matrix-mcp.db"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "_txlock=immediate"}
+	query := url.Values{"_txlock": {"immediate"}}
 	var db *dbutil.Database
 	if cfg.DBKey == "" {
-		db, err = dbutil.NewWithDialect(dsn.String(), "sqlite3-fk-wal")
+		db, err = dbutil.NewWithDialect(sqliteFileURI(path, query), "sqlite3-fk-wal")
 	} else {
-		if err := checkSQLCipherSupport(ctx); err != nil {
-			return nil, err
+		if err := prepareSQLCipher(ctx); err != nil {
+			return nil, false, err
 		}
 		// SQLCipher applies the URI key in sqlite3_open_v2, before go-sqlite3
 		// issues its first schema-reading pragma. ConnectHook alone is too late.
-		query := dsn.Query()
 		query.Set("key", "x'"+cfg.DBKey+"'")
-		dsn.RawQuery = query.Encode()
 		raw := sql.OpenDB(&cipherConnector{
-			dsn:    dsn.String(),
+			dsn:    sqliteFileURI(path, query),
 			driver: &sqlite3.SQLiteDriver{ConnectHook: checkCipherConnection},
 		})
 		db, err = dbutil.NewWithDB(raw, "sqlite3")
@@ -72,20 +80,20 @@ func openDatabase(ctx context.Context, cfg Config) (*dbutil.Database, error) {
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Force opening and key validation before crypto upgrades or login.
 	var count int
 	if err := db.QueryRow(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&count); err != nil {
 		_ = db.Close()
-		return nil, err
+		return nil, false, err
 	}
-	return db, nil
+	return db, count == 0, nil
 }
 
 var errNoSQLCipher = errors.New("database encryption requires a SQLCipher-backed build with an active key")
 
-func checkSQLCipherSupport(ctx context.Context) error {
+func prepareSQLCipher(ctx context.Context) error {
 	// Probe the build before passing the real file to the driver. Plain SQLite
 	// accepts unknown URI parameters and could otherwise open an unkeyed file.
 	db, err := sql.Open("sqlite3", ":memory:")
@@ -108,7 +116,12 @@ func checkSQLCipherSupport(ctx context.Context) error {
 	if !fts5 {
 		return errors.New("SQLCipher was built without SQLite FTS5 support")
 	}
-	return nil
+	// Pin the SQLCipher 4 format so a later library with different defaults
+	// still opens existing databases. go-sqlite3 reads the first page before
+	// ConnectHook runs, so the process-wide default is the only setting that
+	// applies to every pooled connection.
+	_, err = db.ExecContext(ctx, "PRAGMA cipher_default_compatibility = 4")
+	return err
 }
 
 type cipherConnector struct {
@@ -152,9 +165,20 @@ func checkCipherConnection(conn *sqlite3.SQLiteConn) error {
 	if err != nil {
 		return err
 	}
+	for name, fn := range litestream.Functions {
+		if err := conn.RegisterFunc(name, fn, true); err != nil {
+			return err
+		}
+	}
+	if err := litestream.DoSetTrace(conn); err != nil {
+		return err
+	}
+	// Match dbutil's sqlite3-fk-wal dialect used for plaintext databases.
 	for _, pragma := range []string{
+		"PRAGMA busy_timeout = 5000",
 		"PRAGMA foreign_keys = ON",
 		"PRAGMA journal_mode = WAL",
+		"PRAGMA synchronous = NORMAL",
 		"PRAGMA temp_store = MEMORY",
 	} {
 		if _, err := conn.Exec(pragma, nil); err != nil {

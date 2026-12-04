@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,10 +59,15 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 		return nil, fmt.Errorf("invalid MATRIX_USER_ID: %w", err)
 	}
 	tokenMode := cfg.AccessToken != ""
-	dbPath := filepath.Join(cfg.DataDir, "matrix-mcp.db")
-	_, statErr := os.Stat(dbPath)
-	freshDB := errors.Is(statErr, os.ErrNotExist)
-	db, err := openDatabase(ctx, cfg)
+	// Verify the Matrix session before creating matrix-mcp.db, so a failed
+	// start does not leave a database behind for the next attempt.
+	cli, err := newMatrixClient(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	cli.Log = log.With().Str("component", "matrix").Logger()
+	// An empty database is fresh even if an earlier start created the file.
+	db, freshDB, err := openDatabase(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
@@ -73,11 +77,6 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 			_ = db.Close()
 		}
 	}()
-	cli, err := newMatrixClient(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	cli.Log = log.With().Str("component", "matrix").Logger()
 	store := &Store{db: db}
 	if err = store.Init(ctx); err != nil {
 		return nil, fmt.Errorf("init store: %w", err)

@@ -23,3 +23,21 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build --target test .
       - run: docker build -t matrix-mcp .
+      - name: smoke test runtime image
+        # The shipped stage has no build tools. Check that its binary rejects an
+        # invalid key and opens SQLCipher storage until login fails.
+        run: |
+          set -u
+          env_args="-e MATRIX_HOMESERVER=http://127.0.0.1:9 -e MATRIX_USER_ID=@smoke:example.test
+            -e MATRIX_PASSWORD=smoke -e PICKLE_KEY=smoke-pickle
+            -e MCP_BEARER_TOKEN=smoke-bearer-token-with-32-characters -e DATABASE_ENCRYPTION=required"
+          if out=$(docker run --rm $env_args -e DATABASE_KEY=invalid matrix-mcp 2>&1); then
+            echo "image accepted an invalid DATABASE_KEY"; exit 1
+          fi
+          echo "$out"
+          echo "$out" | grep -q 'DATABASE_KEY must contain'
+          if out=$(docker run --rm $env_args -e DATABASE_KEY="$(openssl rand -hex 32)" matrix-mcp 2>&1); then
+            echo "image started without a homeserver"; exit 1
+          fi
+          echo "$out"
+          echo "$out" | grep -q 'crypto init / login'
