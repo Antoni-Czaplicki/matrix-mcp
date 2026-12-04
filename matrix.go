@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -133,6 +134,7 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 	for roomID := range cfg.ExcludedRoomIDs {
 		excludedRooms = append(excludedRooms, roomID)
 	}
+	slices.Sort(excludedRooms)
 	syncer.FilterJSON = &mautrix.Filter{
 		Room: &mautrix.RoomFilter{NotRooms: excludedRooms, Timeline: &mautrix.FilterPart{Limit: 30}},
 	}

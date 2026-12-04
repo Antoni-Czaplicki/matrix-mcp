@@ -16,6 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix/id"
 )
 
 const version = "0.1.0"
@@ -36,8 +37,8 @@ type Config struct {
 	BackfillPerRoom       int
 	PublicURL             string
 	ExcludedRoomIDs       roomExclusions
-	BridgeBotUserIDs      string
-	BridgeCommandPrefixes string
+	BridgeBotUserIDs      map[id.UserID]struct{}
+	BridgeCommandPrefixes []string
 }
 
 func env(key, def string) string {
@@ -68,8 +69,14 @@ func loadConfig() (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	cfg.BridgeBotUserIDs = os.Getenv("BRIDGE_BOT_USER_IDS")
-	cfg.BridgeCommandPrefixes = os.Getenv("BRIDGE_COMMAND_PREFIXES")
+	cfg.BridgeBotUserIDs, err = parseBridgeBotUserIDs(os.Getenv("BRIDGE_BOT_USER_IDS"))
+	if err != nil {
+		return cfg, err
+	}
+	cfg.BridgeCommandPrefixes, err = parseBridgeCommandPrefixes(os.Getenv("BRIDGE_COMMAND_PREFIXES"))
+	if err != nil {
+		return cfg, err
+	}
 	cfg.BackfillPerRoom, _ = strconv.Atoi(env("BACKFILL_PER_ROOM", "200"))
 	var missing []string
 	for name, v := range map[string]string{

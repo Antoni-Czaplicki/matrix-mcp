@@ -7,6 +7,8 @@ import (
 	"strings"
 	"unicode"
 
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -35,6 +37,38 @@ func parseRoomExclusions(raw string) (roomExclusions, error) {
 	return exclusions, nil
 }
 
+func parseBridgeBotUserIDs(raw string) (map[id.UserID]struct{}, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	bots := make(map[id.UserID]struct{})
+	for i, entry := range strings.Split(raw, ",") {
+		bot := id.UserID(strings.TrimSpace(entry))
+		localpart, _, err := bot.Parse()
+		if err != nil || localpart == "" ||
+			strings.IndexFunc(bot.String(), func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return nil, fmt.Errorf("BRIDGE_BOT_USER_IDS entry %d must be a Matrix user ID", i+1)
+		}
+		bots[bot] = struct{}{}
+	}
+	return bots, nil
+}
+
+func parseBridgeCommandPrefixes(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	prefixes := strings.Split(raw, ",")
+	for i, prefix := range prefixes {
+		prefix = strings.TrimSpace(prefix)
+		if prefix == "" || strings.IndexFunc(prefix, unicode.IsControl) >= 0 {
+			return nil, fmt.Errorf("BRIDGE_COMMAND_PREFIXES entry %d must be a non-empty prefix without control characters", i+1)
+		}
+		prefixes[i] = strings.ToLower(prefix)
+	}
+	return prefixes, nil
+}
+
 func (exclusions roomExclusions) contains(roomID id.RoomID) bool {
 	_, excluded := exclusions[roomID]
 	return excluded
@@ -57,14 +91,76 @@ func (app *App) resolveSendRoom(ctx context.Context, ref string) (*RoomInfo, err
 	if len(app.cfg.ExcludedRoomIDs) == 0 {
 		return app.rooms.Get(ctx, target.id)
 	}
-	room, err := app.rooms.load(ctx, target.id)
+	events, err := app.cli.StateAsArray(ctx, target.id)
 	if err != nil {
 		return nil, err
 	}
+	state := make(mautrix.RoomStateMap)
+	for _, evt := range events {
+		if evt == nil || evt.StateKey == nil {
+			return nil, errors.New("invalid live room state")
+		}
+		evt.RoomID = target.id
+		if state[evt.Type] == nil {
+			state[evt.Type] = make(map[string]*event.Event)
+		}
+		state[evt.Type][*evt.StateKey] = evt
+	}
+	room := app.rooms.roomInfo(target.id, state)
 	if room.possibleBridgeManagement {
 		return nil, errors.New("sending messages to bridge management rooms is disabled when room exclusions are configured")
 	}
+	// Megolm uses the state store for encryption and key recipients.
+	if room.Encrypted && app.cli.StateStore != nil {
+		if err := app.refreshSendCryptoState(ctx, room.ID, state); err != nil {
+			return nil, err
+		}
+	}
 	return room, nil
+}
+
+func (app *App) refreshSendCryptoState(ctx context.Context, roomID id.RoomID, state mautrix.RoomStateMap) error {
+	store := app.cli.StateStore
+	encryption := state[event.StateEncryption][""]
+	if err := encryption.Content.ParseRaw(encryption.Type); err != nil {
+		return fmt.Errorf("parse live room encryption state: %w", err)
+	}
+	if err := store.SetEncryptionEvent(ctx, roomID, encryption.Content.AsEncryption()); err != nil {
+		return fmt.Errorf("update room encryption state: %w", err)
+	}
+	if visibility := state[event.StateHistoryVisibility][""]; visibility != nil {
+		if err := visibility.Content.ParseRaw(visibility.Type); err != nil {
+			return fmt.Errorf("parse live history visibility: %w", err)
+		}
+		if err := store.SetHistoryVisibility(ctx, roomID, visibility.Content.AsHistoryVisibility()); err != nil {
+			return fmt.Errorf("update room history visibility: %w", err)
+		}
+	}
+	cached, err := store.GetAllMembers(ctx, roomID)
+	if err != nil {
+		return fmt.Errorf("read cached encryption recipients: %w", err)
+	}
+	live := state[event.StateMember]
+	changed := len(cached) != len(live)
+	members := make([]*event.Event, 0, len(live))
+	for userID, member := range live {
+		content, ok := member.Content.Parsed.(*event.MemberEventContent)
+		if !ok {
+			return errors.New("invalid live room membership")
+		}
+		old := cached[id.UserID(userID)]
+		if old == nil || old.Membership != content.Membership {
+			changed = true
+		}
+		members = append(members, member)
+	}
+	if !changed {
+		return nil
+	}
+	if err := store.ReplaceCachedMembers(ctx, roomID, members); err != nil {
+		return fmt.Errorf("refresh encryption recipients: %w", err)
+	}
+	return nil
 }
 
 func (app *App) checkBridgeCommandText(room *RoomInfo, body string) error {
@@ -75,8 +171,9 @@ func (app *App) checkBridgeCommandText(room *RoomInfo, body string) error {
 	if strings.HasPrefix(body, "!") {
 		return errBridgeCommandPolicy
 	}
-	for prefix := range strings.SplitSeq(app.cfg.BridgeCommandPrefixes, ",") {
-		if prefix = strings.TrimSpace(prefix); prefix != "" && strings.HasPrefix(body, prefix) {
+	body = strings.ToLower(body)
+	for _, prefix := range app.cfg.BridgeCommandPrefixes {
+		if strings.HasPrefix(body, prefix) {
 			return errBridgeCommandPolicy
 		}
 	}
@@ -91,10 +188,6 @@ func (app *App) isBridgeBot(user id.UserID) bool {
 	if local == "metabot" || local == "facebookbot" {
 		return true
 	}
-	for bot := range strings.SplitSeq(app.cfg.BridgeBotUserIDs, ",") {
-		if bot = strings.TrimSpace(bot); bot != "" && user == id.UserID(bot) {
-			return true
-		}
-	}
-	return false
+	_, configured := app.cfg.BridgeBotUserIDs[user]
+	return configured
 }

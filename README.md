@@ -50,8 +50,8 @@ The server needs a Matrix account, ideally on the same network as the homeserver
 | `TZ` | | Time zone for date filters without an explicit offset, e.g. `Europe/Warsaw` |
 | `BACKFILL_PER_ROOM` | | Messages indexed per room on first start. Default 200 |
 | `EXCLUDED_ROOM_IDS` | | Comma-separated, case-sensitive Matrix room IDs starting with `!`. Empty leaves all rooms available |
-| `BRIDGE_BOT_USER_IDS` | | Additional comma-separated bot Matrix user IDs to recognize when room exclusions are configured |
-| `BRIDGE_COMMAND_PREFIXES` | | Additional comma-separated bridge command prefixes to block in rooms with bridge bots, such as a custom prefix that doesn't start with `!` |
+| `BRIDGE_BOT_USER_IDS` | | Additional comma-separated bot Matrix user IDs to recognize when room exclusions are configured. Invalid IDs are rejected at startup |
+| `BRIDGE_COMMAND_PREFIXES` | | Additional comma-separated, case-insensitive command prefixes to block in rooms with bridge bots, such as a custom prefix that doesn't start with `!` |
 | `DATA_DIR`, `LISTEN_ADDR`, `DEVICE_NAME` | | Defaults `/data`, `:8080`, `Matrix MCP` |
 
 ```sh

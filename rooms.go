@@ -188,6 +188,56 @@ func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers b
 	if err != nil {
 		return nil, err
 	}
+	info := rc.roomInfo(roomID, state)
+
+	var cp RoomInfo
+	startWorker := false
+	rc.mu.Lock()
+	if rc.leaveGen[roomID] != startLeave {
+		// Left while State() was in flight; do not restore the room.
+		cp = *info
+		rc.mu.Unlock()
+		return &cp, nil
+	}
+	old, exists := rc.rooms[roomID]
+	if fromWorker && !exists {
+		cp = *info
+		rc.mu.Unlock()
+		return &cp, nil
+	}
+	if exists && startDirty < rc.loadedGen[roomID] {
+		// A newer load already published; do not overwrite it with stale state.
+		cp = *old
+		rc.mu.Unlock()
+		return &cp, nil
+	}
+	if exists {
+		info.Tags = old.Tags
+	}
+	if rc.loadedGen == nil {
+		rc.loadedGen = map[id.RoomID]uint64{}
+	}
+	rc.loadedGen[roomID] = startDirty
+	if rc.dirtyGen[roomID] != startDirty {
+		info.dirty = true
+	}
+	rc.applyActivity(info)
+	rc.rooms[roomID] = info
+	delete(rc.invites, roomID)
+	cp = *info
+	if !fromWorker && info.dirty && rc.app != nil && rc.app.ready.Load() {
+		if _, running := rc.reloading[roomID]; !running {
+			startWorker = rc.scheduleReloadLocked(roomID)
+		}
+	}
+	rc.mu.Unlock()
+	if startWorker {
+		rc.startReloadWorker(ctx, roomID)
+	}
+	return &cp, nil
+}
+
+func (rc *RoomCache) roomInfo(roomID id.RoomID, state mautrix.RoomStateMap) *RoomInfo {
 	me := rc.app.cli.UserID
 	info := &RoomInfo{ID: roomID}
 	get := func(t event.Type) *event.Event {
@@ -233,8 +283,10 @@ func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers b
 		for _, evt := range state[bt] {
 			portal = true
 			parse(evt)
-			if c, ok := evt.Content.Parsed.(*event.BridgeEventContent); ok && c.Protocol.ID != "" {
-				info.Network = normalizeNetwork(c.Protocol.ID)
+			if c, ok := evt.Content.Parsed.(*event.BridgeEventContent); ok {
+				if c.Protocol.ID != "" {
+					info.Network = normalizeNetwork(c.Protocol.ID)
+				}
 				if c.Channel.ID != "" && c.BridgeBot != "" && evt.Sender == c.BridgeBot {
 					portalBots[c.BridgeBot] = true
 					info.hasBridgeBot = true
@@ -304,51 +356,7 @@ func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers b
 		}
 	}
 
-	var cp RoomInfo
-	startWorker := false
-	rc.mu.Lock()
-	if rc.leaveGen[roomID] != startLeave {
-		// Left while State() was in flight; do not restore the room.
-		cp = *info
-		rc.mu.Unlock()
-		return &cp, nil
-	}
-	old, exists := rc.rooms[roomID]
-	if fromWorker && !exists {
-		cp = *info
-		rc.mu.Unlock()
-		return &cp, nil
-	}
-	if exists && startDirty < rc.loadedGen[roomID] {
-		// A newer load already published; do not overwrite it with stale state.
-		cp = *old
-		rc.mu.Unlock()
-		return &cp, nil
-	}
-	if exists {
-		info.Tags = old.Tags
-	}
-	if rc.loadedGen == nil {
-		rc.loadedGen = map[id.RoomID]uint64{}
-	}
-	rc.loadedGen[roomID] = startDirty
-	if rc.dirtyGen[roomID] != startDirty {
-		info.dirty = true
-	}
-	rc.applyActivity(info)
-	rc.rooms[roomID] = info
-	delete(rc.invites, roomID)
-	cp = *info
-	if !fromWorker && info.dirty && rc.app != nil && rc.app.ready.Load() {
-		if _, running := rc.reloading[roomID]; !running {
-			startWorker = rc.scheduleReloadLocked(roomID)
-		}
-	}
-	rc.mu.Unlock()
-	if startWorker {
-		rc.startReloadWorker(ctx, roomID)
-	}
-	return &cp, nil
+	return info
 }
 
 // classifyRoom picks the kind of a non-space room from its other members.

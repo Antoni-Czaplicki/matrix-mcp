@@ -119,7 +119,7 @@ func TestRenameSender(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.UpdateBody(ctx, "$2", ""); err != nil {
+	if err := s.UpdateBody(ctx, "!a:x", "$2", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RenameSender(ctx, "!a:x", "@wa_1:x", "Žofie Nováková"); err != nil {
