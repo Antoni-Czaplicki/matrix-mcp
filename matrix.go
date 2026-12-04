@@ -31,6 +31,7 @@ type App struct {
 	rooms  *RoomCache
 
 	ready      atomic.Bool
+	starting   atomic.Bool
 	verified   atomic.Bool
 	lastSyncOK atomic.Int64
 
@@ -219,7 +220,7 @@ func (app *App) onSync(ctx context.Context, resp *mautrix.RespSync, since string
 	for roomID := range resp.Rooms.Invite {
 		app.rooms.AddInvite(roomID)
 	}
-	if !app.ready.Load() {
+	if !app.ready.Load() && app.starting.CompareAndSwap(false, true) {
 		// First sync finished: load the room list and start history indexing in the background.
 		go func() {
 			app.rooms.LoadAll(context.WithoutCancel(ctx))
