@@ -20,6 +20,42 @@ var errBridgeCommandPolicy = errors.New("sending bridge command prefixes is disa
 var errRawEventPolicy = errors.New("caller-supplied raw events are disabled when room exclusions are configured")
 var errBridgeManagementPolicy = errors.New("sending messages to bridge management rooms is disabled when room exclusions are configured")
 var errBridgeInvitePolicy = errors.New("inviting bridge bots or bridged users is disabled when room exclusions are configured")
+var errBridgeAliasPolicy = errors.New("bridge room aliases are disabled when room exclusions are configured")
+var errEventRoomMismatch = errors.New("event belongs to a different room")
+
+// bridgeNamespaces are user and alias localpart prefixes that bridges claim. Using
+// one can make a bridge create a new portal room with an ID that isn't excluded.
+var bridgeNamespaces = append(append([]string{}, knownNetworks...), "irc")
+
+func inBridgeNamespace(localpart string) bool {
+	for _, network := range bridgeNamespaces {
+		if strings.HasPrefix(localpart, network+"_") {
+			return true
+		}
+	}
+	return false
+}
+
+// checkRoomAlias rejects aliases in a bridge namespace before they are resolved,
+// since even a directory lookup can make a bridge create the portal.
+func (app *App) checkRoomAlias(alias id.RoomAlias) error {
+	if len(app.cfg.ExcludedRoomIDs) == 0 {
+		return nil
+	}
+	localpart, _, _ := strings.Cut(strings.TrimPrefix(alias.String(), "#"), ":")
+	if inBridgeNamespace(strings.ToLower(localpart)) {
+		return errBridgeAliasPolicy
+	}
+	return nil
+}
+
+// checkEventRoom rejects an event whose room differs from the room it was requested for.
+func checkEventRoom(evt *event.Event, roomID id.RoomID) error {
+	if evt != nil && evt.RoomID != "" && evt.RoomID != roomID {
+		return errEventRoomMismatch
+	}
+	return nil
+}
 
 func parseRoomExclusions(raw string) (roomExclusions, error) {
 	if strings.TrimSpace(raw) == "" {
@@ -144,7 +180,8 @@ func (app *App) checkInvitees(users []id.UserID) error {
 		return nil
 	}
 	for _, user := range users {
-		if network, _ := networkOf(user); network != "" || app.isBridgeBot(user) {
+		localpart, _, _ := user.Parse()
+		if inBridgeNamespace(strings.ToLower(localpart)) || app.isBridgeBot(user) {
 			return errBridgeInvitePolicy
 		}
 	}

@@ -183,12 +183,17 @@ func (rc *RoomCache) loadAt(ctx context.Context, roomID id.RoomID, seedMembers b
 		return nil, err
 	}
 	state, err := rc.fetchState(ctx, roomID, seedMembers, startDirty)
-
 	if err != nil {
 		return nil, err
 	}
 	info := rc.roomInfo(roomID, state)
-
+	if create := state[event.StateCreate][""]; create != nil {
+		if c, ok := create.Content.Parsed.(*event.CreateEventContent); ok && rc.exclusions.contains(c.GetPredecessor().RoomID) {
+			// The policy only covers listed IDs; a replacement room must be added explicitly.
+			rc.app.log.Warn().Stringer("room_id", roomID).Stringer("predecessor", c.GetPredecessor().RoomID).
+				Msg("room upgraded from an excluded room is not excluded; add its ID to EXCLUDED_ROOM_IDS")
+		}
+	}
 	var cp RoomInfo
 	startWorker := false
 	rc.mu.Lock()
@@ -711,6 +716,9 @@ func (app *App) resolveRoomTarget(ctx context.Context, ref string) (roomTarget, 
 		return roomTarget{id: roomID}, app.cfg.ExcludedRoomIDs.check(roomID)
 	}
 	if strings.HasPrefix(ref, "#") {
+		if err := app.checkRoomAlias(id.RoomAlias(ref)); err != nil {
+			return roomTarget{}, err
+		}
 		resp, err := app.cli.ResolveAlias(ctx, id.RoomAlias(ref))
 		if err != nil {
 			return roomTarget{}, fmt.Errorf("resolve alias: %w", err)

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -184,6 +186,66 @@ func TestRoomExclusionsPurgeAcrossRestart(t *testing.T) {
 	}
 }
 
+// TestPurgeExcludedRoomWithoutMessages covers a room with a preview and a backfill
+// marker but no indexed messages, where the purge skips the message and FTS deletes.
+func TestPurgeExcludedRoomWithoutMessages(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "matrix-mcp.db")
+	db, err := dbutil.NewWithDialect("file:"+path+"?_txlock=immediate", "sqlite3-fk-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	plain := &Store{db: db}
+	if err := plain.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	allowed := &Message{EventID: "$allowed", RoomID: allowedRoom.String(), Body: "kept message", TS: 1}
+	if err := plain.Index(ctx, allowed); err != nil {
+		t.Fatal(err)
+	}
+	for _, roomID := range []id.RoomID{allowedRoom, excludedRoom} {
+		plain.SaveActivity(ctx, roomID, &activity{TS: 2, Preview: "preview"})
+		if err := plain.MarkBackfilled(ctx, roomID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	policy := &Store{db: db, exclusions: roomExclusions{excludedRoom: {}}}
+	if err := policy.PurgeExcludedRooms(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if act, err := plain.LoadActivity(ctx); err != nil || len(act) != 1 || act[allowedRoom] == nil {
+		t.Fatalf("activity after purge: %+v, %v", act, err)
+	}
+	if marker, err := plain.GetKV(ctx, "backfilled:"+excludedRoom.String()); err != nil || marker != "" {
+		t.Fatalf("excluded backfill marker after purge: %q, %v", marker, err)
+	}
+	if marker, err := plain.GetKV(ctx, "backfilled:"+allowedRoom.String()); err != nil || marker == "" {
+		t.Fatalf("allowed backfill marker after purge: %q, %v", marker, err)
+	}
+	if hits, err := plain.Search(ctx, SearchQuery{Text: "kept", Limit: 10}); err != nil || len(hits) != 1 {
+		t.Fatalf("allowed message after purge: %+v, %v", hits, err)
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type roomPolicyTransport func(*http.Request) (*http.Response, error)
 
 func (f roomPolicyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -210,7 +272,24 @@ func TestRoomExclusionsMCP(t *testing.T) {
 		var body string
 		switch {
 		case path == "joined_rooms":
-			body = `{"joined_rooms":["!allowed:example.test","!excluded:example.test","!ghosts:example.test"]}`
+			body = `{"joined_rooms":["!allowed:example.test","!excluded:example.test","!ghosts:example.test","!upgraded:example.test"]}`
+		case path == "rooms/!upgraded:example.test/state":
+			body = `[{"type":"m.room.create","state_key":"","content":{"predecessor":{"room_id":"!excluded:example.test"}}},
+				{"type":"m.room.member","state_key":"@me:example.test","content":{"membership":"join"}}]`
+		case path == "rooms/!allowed:example.test/event/$foreign":
+			body = `{"type":"m.room.message","room_id":"!excluded:example.test","event_id":"$foreign","sender":"@alice:example.test",
+				"origin_server_ts":1,"content":{"msgtype":"m.image","body":"secret.png","url":"mxc://example.test/secret"}}`
+		case path == "rooms/!allowed:example.test/context/$foreign":
+			body = `{"event":{"type":"m.room.message","room_id":"!excluded:example.test","event_id":"$foreign","sender":"@alice:example.test",
+				"origin_server_ts":1,"content":{"msgtype":"m.text","body":"excluded context"}}}`
+		case path == "rooms/!allowed:example.test/context/$after":
+			body = `{"event":{"type":"m.room.message","room_id":"!allowed:example.test","event_id":"$history","sender":"@alice:example.test",
+				"origin_server_ts":1,"content":{"msgtype":"m.text","body":"allowed context"}},
+				"events_after":[{"type":"m.room.message","room_id":"!excluded:example.test","event_id":"$foreign","sender":"@alice:example.test",
+				"origin_server_ts":2,"content":{"msgtype":"m.text","body":"excluded context"}}]}`
+		case path == "rooms/!allowed:example.test/context/$history":
+			body = `{"event":{"type":"m.room.message","room_id":"!allowed:example.test","event_id":"$history","sender":"@alice:example.test",
+				"origin_server_ts":1,"content":{"msgtype":"m.text","body":"allowed context"}}}`
 		case path == "rooms/!ghosts:example.test/state":
 			// A group chat with a bridge ghost but no bridge bot or portal state.
 			body = `[{"type":"m.room.name","state_key":"","content":{"name":"Ghost group"}},
@@ -255,9 +334,13 @@ func TestRoomExclusionsMCP(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": {"application/json"}}}, nil
 	})
-	app := &App{cfg: Config{ExcludedRoomIDs: s.exclusions, BackfillPerRoom: 1, BridgeCommandPrefixes: []string{"/bridge"}}, store: s, cli: cli, log: zerolog.Nop(), waiters: map[int]*waiter{}}
+	logs := &lockedBuffer{}
+	app := &App{cfg: Config{ExcludedRoomIDs: s.exclusions, BackfillPerRoom: 1, BridgeCommandPrefixes: []string{"/bridge"}}, store: s, cli: cli, log: zerolog.New(logs), waiters: map[int]*waiter{}}
 	app.rooms = NewRoomCache(app)
 	app.rooms.LoadAll(ctx)
+	if got := logs.String(); !strings.Contains(got, "!upgraded:example.test") || !strings.Contains(got, "EXCLUDED_ROOM_IDS") {
+		t.Fatalf("missing warning for a room upgraded from an excluded room: %s", got)
+	}
 	app.rooms.AddInvite(excludedRoom)
 	app.ready.Store(true)
 	server := mcp.NewServer(&mcp.Implementation{Name: "matrix-mcp-test", Version: "test"}, nil)
@@ -295,6 +378,23 @@ func TestRoomExclusionsMCP(t *testing.T) {
 		call("download_media", map[string]any{"room": ref, "message_id": "$excluded"}, true)
 	}
 	call("download_media", map[string]any{"room": allowedRoom, "message_id": "$raw", "event": map[string]any{"room_id": allowedRoom}}, true)
+	// Events returned for a permitted room must actually belong to it.
+	if got := call("download_media", map[string]any{"room": allowedRoom, "message_id": "$foreign"}, true); !strings.Contains(got, errEventRoomMismatch.Error()) {
+		t.Fatalf("download_media with a foreign event: %s", got)
+	}
+	for _, eventID := range []string{"$foreign", "$after"} {
+		if got := call("get_message_context", map[string]any{"room": allowedRoom, "message_id": eventID}, true); strings.Contains(got, "excluded context") {
+			t.Fatalf("get_message_context leaked a foreign event: %s", got)
+		}
+	}
+	if got := call("get_message_context", map[string]any{"room": allowedRoom, "message_id": "$history"}, false); !strings.Contains(got, "allowed context") {
+		t.Fatalf("get_message_context: %s", got)
+	}
+	// Bridge-namespace aliases are rejected before any directory lookup or join.
+	for _, alias := range []string{"#telegram_123:example.test", "#irc_#chan:example.test", "#WhatsApp_456:example.test"} {
+		call("join_room", map[string]any{"room": alias}, true)
+		call("get_room", map[string]any{"room": alias}, true)
+	}
 	for _, name := range []string{"matrix_api", "decrypt_events", "bridge_command"} {
 		if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name}); err == nil {
 			t.Errorf("restricted tool %s is callable", name)
@@ -320,7 +420,7 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	call("send_message", map[string]any{"room": "Ghost group", "text": "ordinary group message"}, false)
 
 	// Bridge bots and recognized ghosts can't be invited; other users can.
-	for _, user := range []string{"@slackbot:example.test", "@whatsapp_456:example.test", "@metabot:example.test"} {
+	for _, user := range []string{"@slackbot:example.test", "@whatsapp_456:example.test", "@metabot:example.test", "@irc_nick:example.test"} {
 		call("invite_user", map[string]any{"room": allowedRoom, "user_id": user}, true)
 		call("create_room", map[string]any{"name": "new", "invite": []string{"@bob:example.test", user}}, true)
 	}

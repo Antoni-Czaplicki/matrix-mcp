@@ -368,6 +368,11 @@ func registerTools(s *mcp.Server, app *App) {
 			raw = append(raw, resp.EventsAfter...)
 			var msgs []*Message
 			for _, evt := range raw {
+				if err := checkEventRoom(evt, room.ID); err != nil {
+					return nil, err
+				}
+			}
+			for _, evt := range raw {
 				if evt == nil {
 					continue
 				}
@@ -624,6 +629,9 @@ func registerTools(s *mcp.Server, app *App) {
 				evt, err = app.cli.GetEvent(ctx, room.ID, id.EventID(in.EventID))
 			}
 			if err != nil {
+				return nil, err
+			}
+			if err := checkEventRoom(evt, room.ID); err != nil {
 				return nil, err
 			}
 			evt.RoomID = room.ID
