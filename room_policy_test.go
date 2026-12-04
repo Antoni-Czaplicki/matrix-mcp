@@ -64,6 +64,7 @@ func TestBridgePolicyConfig(t *testing.T) {
 func TestBridgeCommandText(t *testing.T) {
 	app := &App{cfg: Config{ExcludedRoomIDs: roomExclusions{excludedRoom: {}}, BridgeCommandPrefixes: []string{"/bridge"}}}
 	for _, body := range []string{
+		"!!! congrats",
 		"!wa login",
 		"  !wa login",
 		"/BRIDGE login",

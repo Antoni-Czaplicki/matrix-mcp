@@ -16,7 +16,7 @@ import (
 type roomExclusions map[id.RoomID]struct{}
 
 var errExcludedRoom = errors.New("room is unavailable by policy")
-var errBridgeCommandPolicy = errors.New("sending bridge command prefixes is disabled when room exclusions are configured")
+var errBridgeCommandPolicy = errors.New(`text starting with "!" or a configured bridge command prefix is blocked when room exclusions are configured. For ordinary text, remove the leading prefix`)
 var errRawEventPolicy = errors.New("caller-supplied raw events are disabled when room exclusions are configured")
 var errBridgeManagementPolicy = errors.New("sending messages to bridge management rooms is disabled when room exclusions are configured")
 var errBridgeInvitePolicy = errors.New("inviting bridge bots or bridged users is disabled when room exclusions are configured")
