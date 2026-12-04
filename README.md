@@ -61,7 +61,7 @@ Put it behind HTTPS. Keep the `/data` volume: it holds the device keys, the cryp
 
 ### Homeservers with password login disabled
 
-Set `MATRIX_ACCESS_TOKEN` instead of `MATRIX_PASSWORD`. The server checks that the token belongs to `MATRIX_USER_ID` and reads its device ID from Matrix. Use a new device dedicated to this MCP instance, with no published keys. Token mode keeps its own crypto store and index in `DATA_DIR/matrix-mcp-token.db`. If you switch from password mode, keep your previous database and provision a new device for token mode. Keep the token-mode data directory for later starts, and use a fresh data directory for a different account or device. A replacement token must belong to the same account and device. `DEVICE_NAME` only applies when the server logs in with a password.
+Set `MATRIX_ACCESS_TOKEN` instead of `MATRIX_PASSWORD`. The server checks that the token belongs to `MATRIX_USER_ID` and reads its device ID from Matrix. Use a new device dedicated to this MCP instance with no published keys, or a token for the same device already stored in `DATA_DIR/matrix-mcp.db`. Keep the data directory for later starts, and use a fresh data directory for a different account or device. A replacement token must belong to the same account and device. `DEVICE_NAME` only applies when the server logs in with a password.
 
 Use a long-lived token or replace it before expiry and restart the MCP server. Leave `PUBLIC_URL` unset and use the separate `MCP_BEARER_TOKEN` to connect clients. The built-in OAuth consent screen uses Matrix password login.
 

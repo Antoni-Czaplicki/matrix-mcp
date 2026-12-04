@@ -65,16 +65,11 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (_ *App, err er
 	}
 	cli.Log = log.With().Str("component", "matrix").Logger()
 	tokenMode := cfg.AccessToken != ""
-	dbName := "matrix-mcp.db"
-	if tokenMode {
-		// A pre-issued device has its own keys; leave password-mode state alone.
-		dbName = "matrix-mcp-token.db"
-	}
-	dbPath := filepath.Join(cfg.DataDir, dbName)
-	if tokenMode {
-		dbPath = (&url.URL{Path: dbPath}).EscapedPath()
-	}
-	db, err := dbutil.NewWithDialect(fmt.Sprintf("file:%s?_txlock=immediate", dbPath), "sqlite3-fk-wal")
+	dbPath := filepath.Join(cfg.DataDir, "matrix-mcp.db")
+	_, statErr := os.Stat(dbPath)
+	freshDB := errors.Is(statErr, os.ErrNotExist)
+	dbURI := (&url.URL{Path: filepath.ToSlash(dbPath)}).EscapedPath()
+	db, err := dbutil.NewWithDialect(fmt.Sprintf("file:%s?_txlock=immediate", dbURI), "sqlite3-fk-wal")
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
@@ -84,13 +79,15 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (_ *App, err er
 		}
 	}()
 	store := &Store{db: db}
-	if tokenMode {
-		if err = store.Init(ctx); err != nil {
-			return nil, fmt.Errorf("init store: %w", err)
-		}
+	if err = store.Init(ctx); err != nil {
+		return nil, fmt.Errorf("init store: %w", err)
+	}
+	if tokenMode && freshDB {
 		if err = store.BindMatrixDevice(ctx, cli.UserID, cli.DeviceID); err != nil {
 			return nil, fmt.Errorf("bind store to Matrix device: %w", err)
 		}
+	} else if err = store.CheckMatrixDevice(ctx, userID, cli.DeviceID); err != nil {
+		return nil, fmt.Errorf("bind store to Matrix device: %w", err)
 	}
 	helper, err := cryptohelper.NewCryptoHelper(cli, []byte(cfg.PickleKey), db)
 	if err != nil {
@@ -111,12 +108,10 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (_ *App, err er
 	if err = helper.Init(ctx); err != nil {
 		return nil, fmt.Errorf("crypto init / login: %w", err)
 	}
-	cli.Crypto = helper
-	if !tokenMode {
-		if err = store.Init(ctx); err != nil {
-			return nil, fmt.Errorf("init store: %w", err)
-		}
+	if err = store.BindMatrixDevice(ctx, cli.UserID, cli.DeviceID); err != nil {
+		return nil, fmt.Errorf("bind store to Matrix device: %w", err)
 	}
+	cli.Crypto = helper
 	app.rooms = NewRoomCache(app)
 	app.log.Info().Stringer("user_id", cli.UserID).Stringer("device_id", cli.DeviceID).Msg("logged in")
 

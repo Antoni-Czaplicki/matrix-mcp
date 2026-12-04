@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -91,13 +92,12 @@ func TestNewAppWithMatrixAccessToken(t *testing.T) {
 		t.Fatalf("expected a data directory user mismatch, got %v", err)
 	}
 
-	cfg.UserID, cfg.DataDir = user, filepath.Join(t.TempDir(), "with?query#fragment%25")
-	if err := os.Mkdir(cfg.DataDir, 0o700); err != nil {
-		t.Fatal(err)
+	dirName := "with?query#fragment%25"
+	if runtime.GOOS == "windows" {
+		dirName = "with#fragment%25"
 	}
-	legacyDB := filepath.Join(cfg.DataDir, "matrix-mcp.db")
-	const legacyContents = "existing password-mode data"
-	if err := os.WriteFile(legacyDB, []byte(legacyContents), 0o600); err != nil {
+	cfg.UserID, cfg.DataDir = user, filepath.Join(t.TempDir(), dirName)
+	if err := os.Mkdir(cfg.DataDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, token := range []string{"test-original-session", "test-renewed-session"} {
@@ -118,16 +118,106 @@ func TestNewAppWithMatrixAccessToken(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "store belongs to a different Matrix account or device") {
 		t.Fatalf("expected a crypto store device mismatch, got %v", err)
 	}
-	if contents, err := os.ReadFile(legacyDB); err != nil || string(contents) != legacyContents {
-		t.Fatal("token mode touched the existing password-mode database")
-	}
-	if _, err := os.Stat(filepath.Join(cfg.DataDir, "matrix-mcp-token.db")); err != nil {
-		t.Fatalf("token-mode database not created at the literal filesystem path: %v", err)
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "matrix-mcp.db")); err != nil {
+		t.Fatalf("database not created at the literal filesystem path: %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if queries != 3 || uploads != 1 {
 		t.Errorf("expected three key queries and one successful upload, got %d queries and %d successful uploads", queries, uploads)
+	}
+}
+
+func TestMatrixAccessTokenLegacyPasswordStore(t *testing.T) {
+	const user = "@bot:example.test"
+	const passDevice = "PASSDEVICE"
+	var mu sync.Mutex
+	var keys *mautrix.DeviceKeys
+	var uploads int
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/_matrix/client/v3/login" {
+			_ = json.NewEncoder(w).Encode(mautrix.RespLogin{
+				UserID:      user,
+				DeviceID:    passDevice,
+				AccessToken: "test-password-session",
+			})
+			return
+		}
+		var deviceID id.DeviceID = passDevice
+		switch r.Header.Get("Authorization") {
+		case "Bearer test-password-session", "Bearer test-same-device-token":
+		case "Bearer test-other-device-token":
+			deviceID = "OTHERDEVICE"
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"errcode":"M_UNKNOWN_TOKEN"}`)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/_matrix/client/v3/account/whoami":
+			_ = json.NewEncoder(w).Encode(mautrix.RespWhoami{UserID: user, DeviceID: deviceID})
+		case r.Method == http.MethodPost && r.URL.Path == "/_matrix/client/v3/keys/query":
+			resp := mautrix.RespQueryKeys{DeviceKeys: map[id.UserID]map[id.DeviceID]mautrix.DeviceKeys{}}
+			if keys != nil {
+				resp.DeviceKeys[user] = map[id.DeviceID]mautrix.DeviceKeys{passDevice: *keys}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case r.Method == http.MethodPost && r.URL.Path == "/_matrix/client/v3/keys/upload":
+			var upload mautrix.ReqUploadKeys
+			if err := json.NewDecoder(r.Body).Decode(&upload); err != nil || upload.DeviceKeys == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			keys = upload.DeviceKeys
+			uploads++
+			_, _ = io.WriteString(w, `{"one_time_key_counts":{"signed_curve25519":50}}`)
+		default:
+			t.Errorf("unexpected Matrix request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	dataDir := t.TempDir()
+	app, err := NewApp(t.Context(), Config{
+		Homeserver: server.URL, UserID: user, Password: "test-password", PickleKey: "test-pickle", DataDir: dataDir,
+	}, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a pre-existing password-mode database created before identity bindings existed.
+	if _, err := app.db.Exec(t.Context(), `DELETE FROM mcp_kv WHERE key IN ('matrix_user_id', 'matrix_device_id')`); err != nil {
+		t.Fatal(err)
+	}
+	app.Close()
+
+	// Opening the legacy store with a different device must fail without corrupting it.
+	if app, err := NewApp(t.Context(), Config{
+		Homeserver: server.URL, UserID: user, AccessToken: "test-other-device-token", PickleKey: "test-pickle", DataDir: dataDir,
+	}, zerolog.Nop()); err == nil {
+		app.Close()
+		t.Fatal("application accepted a different device against an existing password-mode store")
+	} else if !strings.Contains(err.Error(), "mismatching device ID") {
+		t.Fatalf("expected mismatching device ID error, got %v", err)
+	}
+
+	// Opening the same store with a token for the same device reuses the crypto store seamlessly.
+	app, err = NewApp(t.Context(), Config{
+		Homeserver: server.URL, UserID: user, AccessToken: "test-same-device-token", PickleKey: "test-pickle", DataDir: dataDir,
+	}, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if uploads != 1 {
+		t.Errorf("expected one key upload across password and same-device token starts, got %d", uploads)
 	}
 }
 
