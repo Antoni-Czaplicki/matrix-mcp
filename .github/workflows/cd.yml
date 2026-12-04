@@ -2,6 +2,7 @@ name: CD
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -13,15 +14,38 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/build-image
+      - name: generate image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=ref,event=tag
+            type=raw,value=${{ github.sha }},priority=300,enable=${{ github.ref_type == 'branch' }}
+            type=raw,value=latest,enable=${{ github.ref_type == 'branch' }}
       - name: log in to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: publish runtime image
         shell: bash
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker tag matrix-mcp "$image:$GITHUB_SHA"
-          docker tag matrix-mcp "$image:latest"
-          docker push "$image:$GITHUB_SHA"
-          docker push "$image:latest"
+          # Push the local image that passed the smoke test.
+          mapfile -t refs <<< "$IMAGE_TAGS"
+          for ref in "${refs[@]}"; do
+            docker tag matrix-mcp "$ref"
+            docker push "$ref"
+          done
+
+          ref="${refs[0]}"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$ref")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Could not resolve a SHA-256 digest for $ref" >&2
+            exit 1
+          fi
+          echo "Image for deployment: \`$ref@$digest\`" >> "$GITHUB_STEP_SUMMARY"
