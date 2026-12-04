@@ -144,15 +144,19 @@ func (rc *RoomCache) fetchState(ctx context.Context, roomID id.RoomID, seedMembe
 			rc.app.senderMu.Lock()
 			for stateKey, evt := range state[event.StateMember] {
 				uid := id.UserID(stateKey)
+				_ = evt.Content.ParseRaw(evt.Type)
+				c, ok := evt.Content.Parsed.(*event.MemberEventContent)
+				if !ok {
+					continue
+				}
 				if !refreshExisting {
-					if existing, err := rc.app.cli.StateStore.TryGetMember(ctx, roomID, uid); err != nil || existing != nil {
+					if existing, err := rc.app.cli.StateStore.TryGetMember(ctx, roomID, uid); err != nil {
+						continue
+					} else if existing != nil && existing.Membership == c.Membership {
 						continue
 					}
 				}
-				_ = evt.Content.ParseRaw(evt.Type)
-				if c, ok := evt.Content.Parsed.(*event.MemberEventContent); ok {
-					_ = rc.app.cli.StateStore.SetMember(ctx, roomID, uid, c)
-				}
+				_ = rc.app.cli.StateStore.SetMember(ctx, roomID, uid, c)
 			}
 			rc.app.senderMu.Unlock()
 		}

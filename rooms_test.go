@@ -331,6 +331,7 @@ func TestLoadUpdatesEncryptionStateWithoutClobberingMembers(t *testing.T) {
 			{"type": "m.room.encryption", "state_key": "", "sender": "@me:x", "event_id": "$e", "room_id": "!enc:x", "content": map[string]any{"algorithm": "m.megolm.v1.aes-sha2"}},
 			{"type": "m.room.member", "state_key": "@alice:x", "sender": "@alice:x", "event_id": "$m1", "room_id": "!enc:x", "content": map[string]any{"membership": "join", "displayname": "Old Alice"}},
 			{"type": "m.room.member", "state_key": "@bob:x", "sender": "@bob:x", "event_id": "$m2", "room_id": "!enc:x", "content": map[string]any{"membership": "join", "displayname": "Bob"}},
+			{"type": "m.room.member", "state_key": "@departed:x", "sender": "@departed:x", "event_id": "$m3", "room_id": "!enc:x", "content": map[string]any{"membership": "leave", "displayname": "Departed"}},
 		})
 	}))
 	t.Cleanup(hs.Close)
@@ -341,8 +342,9 @@ func TestLoadUpdatesEncryptionStateWithoutClobberingMembers(t *testing.T) {
 	stateStore := mautrix.NewMemoryStateStore()
 	cli.StateStore = stateStore
 	room := id.RoomID("!enc:x")
-	// Simulate /sync already having a newer profile for Alice.
+	// Simulate /sync already having a newer profile for Alice, and a stale join row for a departed member.
 	_ = stateStore.SetMember(ctx, room, "@alice:x", &event.MemberEventContent{Membership: event.MembershipJoin, Displayname: "Synced Alice"})
+	_ = stateStore.SetMember(ctx, room, "@departed:x", &event.MemberEventContent{Membership: event.MembershipJoin, Displayname: "Departed"})
 	app := &App{cli: cli, log: zerolog.Nop()}
 	app.ready.Store(true)
 	rc := &RoomCache{
@@ -352,7 +354,8 @@ func TestLoadUpdatesEncryptionStateWithoutClobberingMembers(t *testing.T) {
 	}
 
 	// First Get on an uncached room (e.g. join_room before /sync) must record
-	// m.room.encryption and seed missing recipients without overwriting synced profiles.
+	// m.room.encryption, seed missing recipients, and update membership changes
+	// (like departed members) without overwriting synced display names.
 	info, err := rc.Get(ctx, room)
 	if err != nil {
 		t.Fatal(err)
@@ -368,6 +371,9 @@ func TestLoadUpdatesEncryptionStateWithoutClobberingMembers(t *testing.T) {
 	}
 	if m, _ := stateStore.TryGetMember(ctx, room, "@bob:x"); m == nil || m.Displayname != "Bob" {
 		t.Fatalf("uncached Get did not seed missing Bob recipient: %+v", m)
+	}
+	if m, _ := stateStore.GetMember(ctx, room, "@departed:x"); m.Membership != event.MembershipLeave {
+		t.Fatalf("uncached Get kept stale join membership for departed user: %+v", m)
 	}
 
 	// Subsequent dirty Get on an already-cached room must not touch member profiles.
