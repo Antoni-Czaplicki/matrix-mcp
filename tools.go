@@ -450,7 +450,7 @@ func registerTools(s *mcp.Server, app *App) {
 			case "emote":
 				content.MsgType = event.MsgEmote
 			}
-			if err := app.checkBridgeCommandText(room, content.Body); err != nil {
+			if err := app.checkBridgeCommandText(content.Body); err != nil {
 				return nil, err
 			}
 			app.addRelations(&content, room.ID, in.ReplyTo, in.ThreadRoot)
@@ -489,7 +489,7 @@ func registerTools(s *mcp.Server, app *App) {
 			content.SetEdit(id.EventID(in.EventID))
 			content.NewContent = &newContent
 			for _, body := range []string{content.Body, newContent.Body} {
-				if err := app.checkBridgeCommandText(room, body); err != nil {
+				if err := app.checkBridgeCommandText(body); err != nil {
 					return nil, err
 				}
 			}
@@ -553,7 +553,7 @@ func registerTools(s *mcp.Server, app *App) {
 				content.Body = in.Caption
 			}
 			for _, body := range []string{content.Body, content.FileName} {
-				if err := app.checkBridgeCommandText(room, body); err != nil {
+				if err := app.checkBridgeCommandText(body); err != nil {
 					return nil, err
 				}
 			}
@@ -735,6 +735,9 @@ func registerTools(s *mcp.Server, app *App) {
 
 	tool(s, app, &mcp.Tool{Name: "invite_user", Description: "Invite a Matrix user to a room.", Annotations: writes("Invite user", false)},
 		func(ctx context.Context, in InviteIn) (any, error) {
+			if err := app.checkInvitees([]id.UserID{id.UserID(in.UserID)}); err != nil {
+				return nil, err
+			}
 			room, err := app.resolveRoom(ctx, in.Room)
 			if err != nil {
 				return nil, err
@@ -772,6 +775,9 @@ func registerTools(s *mcp.Server, app *App) {
 			}
 			for _, u := range in.Invite {
 				req.Invite = append(req.Invite, id.UserID(u))
+			}
+			if err := app.checkInvitees(req.Invite); err != nil {
+				return nil, err
 			}
 			if in.Encrypted == nil || *in.Encrypted {
 				req.InitialState = append(req.InitialState, &event.Event{

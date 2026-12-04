@@ -73,23 +73,43 @@ func (s *Store) PurgeExcludedRooms(ctx context.Context) error {
 	if len(s.exclusions) == 0 {
 		return nil
 	}
+	rooms := make([]any, 0, len(s.exclusions))
+	markers := make([]any, 0, len(s.exclusions))
+	for roomID := range s.exclusions {
+		rooms = append(rooms, roomID.String())
+		markers = append(markers, "backfilled:"+roomID.String())
+	}
+	in := sqlPlaceholders(len(rooms))
 	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
-		for roomID := range s.exclusions {
+		// The FTS event_id column is unindexed, so only scan it when there is something to delete.
+		var hasMessages bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM mcp_messages WHERE room_id IN (`+in+`))`, rooms...).Scan(&hasMessages); err != nil {
+			return err
+		}
+		if hasMessages {
 			for _, q := range []string{
-				`DELETE FROM mcp_messages_fts WHERE event_id IN (SELECT event_id FROM mcp_messages WHERE room_id = $1)`,
-				`DELETE FROM mcp_messages WHERE room_id = $1`,
-				`DELETE FROM mcp_room_activity WHERE room_id = $1`,
+				`DELETE FROM mcp_messages_fts WHERE event_id IN (SELECT event_id FROM mcp_messages WHERE room_id IN (` + in + `))`,
+				`DELETE FROM mcp_messages WHERE room_id IN (` + in + `)`,
 			} {
-				if _, err := s.db.Exec(ctx, q, roomID); err != nil {
+				if _, err := s.db.Exec(ctx, q, rooms...); err != nil {
 					return err
 				}
 			}
-			if _, err := s.db.Exec(ctx, `DELETE FROM mcp_kv WHERE key = $1`, "backfilled:"+roomID.String()); err != nil {
-				return err
-			}
 		}
-		return nil
+		if _, err := s.db.Exec(ctx, `DELETE FROM mcp_room_activity WHERE room_id IN (`+in+`)`, rooms...); err != nil {
+			return err
+		}
+		_, err := s.db.Exec(ctx, `DELETE FROM mcp_kv WHERE key IN (`+in+`)`, markers...)
+		return err
 	})
+}
+
+func sqlPlaceholders(n int) string {
+	params := make([]string, n)
+	for i := range params {
+		params[i] = fmt.Sprintf("$%d", i+1)
+	}
+	return strings.Join(params, ", ")
 }
 
 func (s *Store) rebuildFTS(ctx context.Context) error {

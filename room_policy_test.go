@@ -39,12 +39,15 @@ func TestBridgePolicyConfig(t *testing.T) {
 	if !app.isBridgeBot("@custom:example.test") || app.isBridgeBot("@custom:elsewhere.test") {
 		t.Fatal("configured bot should match its full Matrix user ID")
 	}
-	if err := app.checkBridgeCommandText(&RoomInfo{hasBridgeBot: true}, "/BRIDGE login"); err == nil {
+	if err := app.checkBridgeCommandText("/BRIDGE login"); err == nil {
 		t.Fatal("configured command prefix should match case-insensitively")
 	}
 	for _, test := range []struct{ key, value string }{
 		{"BRIDGE_BOT_USER_IDS", "custom:example.test"},
 		{"BRIDGE_BOT_USER_IDS", "@custom"},
+		{"BRIDGE_BOT_USER_IDS", "@custom:"},
+		{"BRIDGE_BOT_USER_IDS", "@:example.test"},
+		{"BRIDGE_BOT_USER_IDS", "@custom:example.test, @other bot:example.test"},
 		{"BRIDGE_COMMAND_PREFIXES", "/bridge,,+command"},
 	} {
 		t.Run(test.value, func(t *testing.T) {
@@ -53,6 +56,31 @@ func TestBridgePolicyConfig(t *testing.T) {
 				t.Fatalf("configuration error = %v, want %s error", err, test.key)
 			}
 		})
+	}
+}
+
+func TestBridgeCommandText(t *testing.T) {
+	app := &App{cfg: Config{ExcludedRoomIDs: roomExclusions{excludedRoom: {}}, BridgeCommandPrefixes: []string{"/bridge"}}}
+	for _, body := range []string{
+		"!wa login",
+		"  !wa login",
+		"/BRIDGE login",
+		"> <@alice:example.test> earlier message\n\n!wa login",
+		"\n\n> <@alice:example.test> earlier message\n> second line\n\n!wa start-chat 123",
+		"\n> <@alice:example.test> quote\n\n  /bridge logout",
+	} {
+		if err := app.checkBridgeCommandText(body); err == nil {
+			t.Errorf("command body %q was allowed", body)
+		}
+	}
+	for _, body := range []string{"hello there", "wait!", "> quoted text\n\nordinary reply", ""} {
+		if err := app.checkBridgeCommandText(body); err != nil {
+			t.Errorf("ordinary body %q was blocked: %v", body, err)
+		}
+	}
+	unrestricted := &App{cfg: Config{BridgeCommandPrefixes: []string{"/bridge"}}}
+	if err := unrestricted.checkBridgeCommandText("!wa login"); err != nil {
+		t.Fatalf("command check without exclusions: %v", err)
 	}
 }
 
@@ -106,15 +134,17 @@ func TestRoomExclusionsPurgeAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := open(roomExclusions{excludedRoom: {}})
+	s := open(roomExclusions{excludedRoom: {}, "!empty:example.test": {}})
 	for _, query := range []SearchQuery{{Text: "shared", Limit: 1}, {Limit: 1}} {
 		hits, err := s.Search(ctx, query)
 		if err != nil || len(hits) != 1 || hits[0].EventID != allowed.EventID {
 			t.Fatalf("search before purge: %+v, %v", hits, err)
 		}
 	}
-	if err := s.PurgeExcludedRooms(ctx); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if err := s.PurgeExcludedRooms(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := s.Index(ctx, excluded); err != nil {
 		t.Fatal(err)
@@ -160,16 +190,6 @@ func (f roomPolicyTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return f(req)
 }
 
-type countingRoomStateStore struct {
-	mautrix.StateStore
-	memberReplacements atomic.Int32
-}
-
-func (s *countingRoomStateStore) ReplaceCachedMembers(ctx context.Context, roomID id.RoomID, members []*event.Event, memberships ...event.Membership) error {
-	s.memberReplacements.Add(1)
-	return s.StateStore.ReplaceCachedMembers(ctx, roomID, members, memberships...)
-}
-
 func TestRoomExclusionsMCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
@@ -179,9 +199,9 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stateStore := &countingRoomStateStore{StateStore: mautrix.NewMemoryStateStore()}
+	stateStore := mautrix.NewMemoryStateStore()
 	cli.StateStore = stateStore
-	var writes atomic.Int32
+	var writes, invites atomic.Int32
 	var portal, encrypted, newMember atomic.Bool
 	portal.Store(true)
 	cli.Client.Transport = roomPolicyTransport(func(req *http.Request) (*http.Response, error) {
@@ -190,7 +210,18 @@ func TestRoomExclusionsMCP(t *testing.T) {
 		var body string
 		switch {
 		case path == "joined_rooms":
-			body = `{"joined_rooms":["!allowed:example.test","!excluded:example.test"]}`
+			body = `{"joined_rooms":["!allowed:example.test","!excluded:example.test","!ghosts:example.test"]}`
+		case path == "rooms/!ghosts:example.test/state":
+			// A group chat with a bridge ghost but no bridge bot or portal state.
+			body = `[{"type":"m.room.name","state_key":"","content":{"name":"Ghost group"}},
+				{"type":"m.room.member","state_key":"@me:example.test","content":{"membership":"join"}},
+				{"type":"m.room.member","state_key":"@whatsapp_123:example.test","content":{"membership":"join"}}]`
+		case req.Method == http.MethodPut && strings.HasPrefix(path, "rooms/!ghosts:example.test/send/m.room.message/"):
+			writes.Add(1)
+			body = `{"event_id":"$ghost-sent"}`
+		case req.Method == http.MethodPost && path == "rooms/!allowed:example.test/invite":
+			invites.Add(1)
+			body = `{}`
 		case path == "rooms/!allowed:example.test/state":
 			body = `[{"type":"m.room.name","state_key":"","content":{"name":"Allowed chat"}},
 				{"type":"m.room.member","room_id":"!allowed:example.test","state_key":"@me:example.test","content":{"membership":"join"}},
@@ -276,7 +307,6 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	if got := call("read_messages", map[string]any{"room": "Allowed chat"}, false); !strings.Contains(got, "allowed history") {
 		t.Fatalf("read_messages: %s", got)
 	}
-	before := stateStore.memberReplacements.Load()
 	call("send_message", map[string]any{"room": allowedRoom, "text": "hello portal"}, false)
 	call("send_message", map[string]any{"room": allowedRoom, "text": "!slack start-chat someone"}, true)
 	call("send_message", map[string]any{"room": allowedRoom, "text": "/BrIdGe login"}, true)
@@ -284,26 +314,30 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	call("send_file", map[string]any{"room": allowedRoom, "base64_data": "eA==", "caption": "!slack login"}, true)
 	call("send_file", map[string]any{"room": allowedRoom, "base64_data": "eA==", "filename": "!slack login", "caption": "ordinary caption"}, true)
 
-	if got := stateStore.memberReplacements.Load(); got != before {
-		t.Fatalf("plaintext sends rewrote the state store membership: %d → %d", before, got)
+	// Appservices also receive events from rooms that only contain their ghosts.
+	call("send_message", map[string]any{"room": "Ghost group", "text": "!wa login"}, true)
+	call("send_message", map[string]any{"room": "Ghost group", "text": "> <@whatsapp_123:example.test> hi\n\n!wa login"}, true)
+	call("send_message", map[string]any{"room": "Ghost group", "text": "ordinary group message"}, false)
+
+	// Bridge bots and recognized ghosts can't be invited; other users can.
+	for _, user := range []string{"@slackbot:example.test", "@whatsapp_456:example.test", "@metabot:example.test"} {
+		call("invite_user", map[string]any{"room": allowedRoom, "user_id": user}, true)
+		call("create_room", map[string]any{"name": "new", "invite": []string{"@bob:example.test", user}}, true)
 	}
+	call("invite_user", map[string]any{"room": allowedRoom, "user_id": "@bob:example.test"}, false)
+	if got := invites.Load(); got != 1 {
+		t.Fatalf("Matrix invites = %d, want 1", got)
+	}
+
+	// The live send check must not write /state results into the crypto state store;
+	// /sync owns membership and encryption updates there.
 	encrypted.Store(true)
-	if _, err := app.resolveSendRoom(ctx, allowedRoom.String()); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := stateStore.IsEncrypted(ctx, allowedRoom); err != nil || !ok {
-		t.Fatalf("encrypted send state = %v, %v", ok, err)
-	}
-	if got := stateStore.memberReplacements.Load(); got != before {
-		t.Fatalf("unchanged encrypted recipients were rewritten: %d → %d", before, got)
-	}
 	newMember.Store(true)
 	if _, err := app.resolveSendRoom(ctx, allowedRoom.String()); err != nil {
 		t.Fatal(err)
 	}
-	member, err := stateStore.GetMember(ctx, allowedRoom, "@new:example.test")
-	if err != nil || member == nil || member.Membership != event.MembershipInvite || stateStore.memberReplacements.Load() != before+1 {
-		t.Fatalf("changed encrypted membership was not refreshed: %v, %v", member, err)
+	if member, err := stateStore.TryGetMember(ctx, allowedRoom, "@new:example.test"); err != nil || member != nil {
+		t.Fatalf("live send check wrote membership to the state store: %v, %v", member, err)
 	}
 
 	// A send must refresh the bridge state instead of trusting the prior portal snapshot.
@@ -311,8 +345,8 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	call("send_message", map[string]any{"room": allowedRoom, "text": "unprefixed command"}, true)
 	call("edit_message", map[string]any{"room": allowedRoom, "message_id": "$sent", "text": "command"}, true)
 	call("send_file", map[string]any{"room": allowedRoom, "base64_data": "eA=="}, true)
-	if got := writes.Load(); got != 1 {
-		t.Fatalf("Matrix sends = %d, want 1", got)
+	if got := writes.Load(); got != 2 {
+		t.Fatalf("Matrix sends = %d, want 2", got)
 	}
 
 	newEvent := func(room id.RoomID, eventID, body string) *event.Event {

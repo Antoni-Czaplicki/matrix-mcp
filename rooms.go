@@ -34,7 +34,6 @@ type RoomInfo struct {
 
 	lastTS                   int64
 	dirty                    bool
-	hasBridgeBot             bool
 	possibleBridgeManagement bool
 }
 
@@ -289,7 +288,6 @@ func (rc *RoomCache) roomInfo(roomID id.RoomID, state mautrix.RoomStateMap) *Roo
 				}
 				if c.Channel.ID != "" && c.BridgeBot != "" && evt.Sender == c.BridgeBot {
 					portalBots[c.BridgeBot] = true
-					info.hasBridgeBot = true
 				}
 			}
 		}
@@ -310,11 +308,8 @@ func (rc *RoomCache) roomInfo(roomID id.RoomID, state mautrix.RoomStateMap) *Roo
 	var bot id.UserID
 	ghosts := 0
 	for _, uid := range others {
-		if rc.app.isBridgeBot(uid) {
-			info.hasBridgeBot = true
-			if !portalBots[uid] {
-				info.possibleBridgeManagement = true
-			}
+		if rc.app.isBridgeBot(uid) && !portalBots[uid] {
+			info.possibleBridgeManagement = true
 		}
 		n, isBot := networkOf(uid)
 		if n != "" && info.Network == "" {
