@@ -226,10 +226,28 @@ func (app *App) onSync(ctx context.Context, resp *mautrix.RespSync, since string
 			app.rooms.LoadAll(context.WithoutCancel(ctx))
 			app.ready.Store(true)
 			app.log.Info().Int("rooms", app.rooms.Count()).Msg("ready")
-			go app.backfillAll(context.WithoutCancel(ctx))
+			go func() {
+				ctx := context.WithoutCancel(ctx)
+				app.syncSenderNames(ctx)
+				app.backfillAll(ctx)
+			}()
 		}()
 	}
 	return true
+}
+
+// onMemberChange keeps indexed sender names in line with display name changes.
+func (app *App) onMemberChange(ctx context.Context, evt *event.Event) {
+	if evt.Content.Parsed == nil {
+		_ = evt.Content.ParseRaw(evt.Type)
+	}
+	content, ok := evt.Content.Parsed.(*event.MemberEventContent)
+	if !ok || content.Membership != event.MembershipJoin || content.Displayname == "" {
+		return
+	}
+	if err := app.store.RenameSender(ctx, evt.RoomID.String(), *evt.StateKey, content.Displayname); err != nil {
+		app.log.Warn().Err(err).Stringer("room_id", evt.RoomID).Msg("failed to update sender name")
+	}
 }
 
 // loadJoinedRoom adds a room joined while the server is running to the room list and indexes its history.
@@ -254,6 +272,9 @@ func (app *App) onEvent(ctx context.Context, evt *event.Event) {
 	}
 	if evt.Type.Class == event.StateEventType || evt.StateKey != nil {
 		app.rooms.MarkDirty(evt.RoomID)
+		if evt.Type == event.StateMember && evt.StateKey != nil {
+			app.onMemberChange(ctx, evt)
+		}
 		return
 	}
 	if evt.Type == event.EventEncrypted {
@@ -357,7 +378,7 @@ func (app *App) backfillAll(ctx context.Context) {
 	if app.cfg.BackfillPerRoom <= 0 {
 		return
 	}
-	for _, room := range app.rooms.List() {
+	for _, room := range app.rooms.List(ctx) {
 		if ctx.Err() != nil {
 			return
 		}

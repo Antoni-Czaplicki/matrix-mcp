@@ -146,6 +146,49 @@ func (s *Store) UpdateBody(ctx context.Context, eventID, body string) error {
 	})
 }
 
+// RenameSender sets the indexed sender name of every message a user sent in a room,
+// so search by sender and search results follow display name changes.
+func (s *Store) RenameSender(ctx context.Context, roomID, sender, name string) error {
+	if roomID == "" || sender == "" || name == "" {
+		return nil
+	}
+	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
+		res, err := s.db.Exec(ctx, `UPDATE mcp_messages SET sender_name = $3 WHERE room_id = $1 AND sender = $2 AND sender_name != $3`, roomID, sender, name)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		_, err = s.db.Exec(ctx, `UPDATE mcp_messages_fts SET sender_name = $3
+			WHERE event_id IN (SELECT event_id FROM mcp_messages WHERE room_id = $1 AND sender = $2)`, roomID, sender, foldText(name))
+		return err
+	})
+}
+
+// SenderName is the indexed name of a sender in a room.
+type SenderName struct {
+	RoomID, Sender, Name string
+}
+
+// SenderNames lists the distinct indexed sender names per room.
+func (s *Store) SenderNames(ctx context.Context) ([]SenderName, error) {
+	rows, err := s.db.Query(ctx, `SELECT DISTINCT room_id, sender, sender_name FROM mcp_messages`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SenderName
+	for rows.Next() {
+		var n SenderName
+		if err := rows.Scan(&n.RoomID, &n.Sender, &n.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) Delete(ctx context.Context, eventID string) error {
 	if eventID == "" {
 		return nil

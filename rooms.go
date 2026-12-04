@@ -400,8 +400,28 @@ func (rc *RoomCache) SetTags(roomID id.RoomID, evt *event.Event) {
 	}
 }
 
-// List returns all rooms sorted by most recent activity.
-func (rc *RoomCache) List() []*RoomInfo {
+// List returns all rooms sorted by most recent activity. Rooms whose state
+// changed since they were loaded (name, members, bridge info) are reloaded
+// first, so names stay current after renames, e.g. when a bridge updates
+// contact names. A room that fails to reload keeps its previous info.
+func (rc *RoomCache) List(ctx context.Context) []*RoomInfo {
+	rc.mu.RLock()
+	var dirty []id.RoomID
+	for roomID, r := range rc.rooms {
+		if r.dirty {
+			dirty = append(dirty, roomID)
+		}
+	}
+	rc.mu.RUnlock()
+	for _, roomID := range dirty {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, err := rc.load(ctx, roomID); err != nil {
+			rc.app.log.Warn().Err(err).Stringer("room_id", roomID).Msg("failed to reload room")
+		}
+	}
+
 	rc.mu.RLock()
 	out := make([]*RoomInfo, 0, len(rc.rooms))
 	for _, r := range rc.rooms {
@@ -430,7 +450,7 @@ func (app *App) resolveRoom(ctx context.Context, ref string) (*RoomInfo, error) 
 	}
 	needle := strings.ToLower(ref)
 	var exact, partial []*RoomInfo
-	for _, r := range app.rooms.List() {
+	for _, r := range app.rooms.List(ctx) {
 		name := strings.ToLower(r.Name)
 		if name == needle {
 			exact = append(exact, r)

@@ -254,7 +254,7 @@ func registerTools(s *mcp.Server, app *App) {
 			q := strings.ToLower(in.Query)
 			var out []*RoomInfo
 			skipped, total := 0, 0
-			for _, r := range app.rooms.List() {
+			for _, r := range app.rooms.List(ctx) {
 				if q != "" && !strings.Contains(strings.ToLower(r.Name), q) {
 					continue
 				}
@@ -795,7 +795,7 @@ func registerTools(s *mcp.Server, app *App) {
 		func(ctx context.Context, in BridgeCommandIn) (any, error) {
 			network := strings.ToLower(strings.TrimSpace(in.Network))
 			var mgmt *RoomInfo
-			for _, r := range app.rooms.List() {
+			for _, r := range app.rooms.List(ctx) {
 				if r.Kind == "bridge_bot" && r.Network == network {
 					mgmt = r
 					break

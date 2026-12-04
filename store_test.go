@@ -105,6 +105,44 @@ func TestActivityRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRenameSender(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t)
+	msgs := []*Message{
+		{EventID: "$1", RoomID: "!a:x", Sender: "@wa_1:x", SenderName: "Skid (WA)", TS: 1, Kind: "text", Body: "hello"},
+		{EventID: "$2", RoomID: "!a:x", Sender: "@wa_1:x", SenderName: "Skid (WA)", TS: 2, Kind: "text", Body: "again"},
+		{EventID: "$3", RoomID: "!b:x", Sender: "@wa_1:x", SenderName: "Skid (WA)", TS: 3, Kind: "text", Body: "other room"},
+	}
+	for _, m := range msgs {
+		if err := s.Index(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RenameSender(ctx, "!a:x", "@wa_1:x", "Tomáš Verner"); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.Search(ctx, SearchQuery{Sender: "Tomáš", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 2 || hits[0].SenderName != "Tomáš Verner" {
+		t.Errorf("sender search after rename: %+v", hits)
+	}
+	if hits, _ := s.Search(ctx, SearchQuery{Text: "tomas", Limit: 10}); len(hits) != 2 {
+		t.Errorf("full-text match on the new name: %d hits, want 2", len(hits))
+	}
+	if hits, _ := s.Search(ctx, SearchQuery{Text: "skid", Limit: 10}); len(hits) != 1 || hits[0].EventID != "$3" {
+		t.Errorf("other room must keep its name: %+v", hits)
+	}
+	names, err := s.SenderNames(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 2 {
+		t.Errorf("distinct sender names: %+v", names)
+	}
+}
+
 func TestRebuildFTS(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)

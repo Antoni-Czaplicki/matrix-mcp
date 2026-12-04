@@ -44,13 +44,49 @@ func fmtTS(ms int64) string {
 }
 
 func (app *App) displayName(ctx context.Context, roomID id.RoomID, userID id.UserID) string {
-	if app.cli.StateStore != nil {
-		if member, err := app.cli.StateStore.GetMember(ctx, roomID, userID); err == nil && member != nil && member.Displayname != "" {
-			return member.Displayname
-		}
+	if name := app.memberName(ctx, roomID, userID); name != "" {
+		return name
 	}
 	localpart, _, _ := userID.Parse()
 	return localpart
+}
+
+// memberName returns the user's display name in the room from the state store, or "" if unknown.
+func (app *App) memberName(ctx context.Context, roomID id.RoomID, userID id.UserID) string {
+	if app.cli.StateStore != nil {
+		if member, err := app.cli.StateStore.GetMember(ctx, roomID, userID); err == nil && member != nil {
+			return member.Displayname
+		}
+	}
+	return ""
+}
+
+// syncSenderNames updates indexed sender names that no longer match the members'
+// current display names, e.g. after renames that happened while the server was down.
+func (app *App) syncSenderNames(ctx context.Context) {
+	names, err := app.store.SenderNames(ctx)
+	if err != nil {
+		app.log.Warn().Err(err).Msg("failed to list indexed sender names")
+		return
+	}
+	updated := 0
+	for _, n := range names {
+		if ctx.Err() != nil {
+			return
+		}
+		name := app.memberName(ctx, id.RoomID(n.RoomID), id.UserID(n.Sender))
+		if name == "" || name == n.Name {
+			continue
+		}
+		if err := app.store.RenameSender(ctx, n.RoomID, n.Sender, name); err != nil {
+			app.log.Warn().Err(err).Str("room_id", n.RoomID).Msg("failed to update sender name")
+			continue
+		}
+		updated++
+	}
+	if updated > 0 {
+		app.log.Info().Int("senders", updated).Msg("updated indexed sender names")
+	}
 }
 
 func stripReplyFallback(body string) string {
