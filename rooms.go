@@ -34,6 +34,7 @@ type RoomInfo struct {
 
 	lastTS                   int64
 	dirty                    bool
+	joined                   bool // this account's own membership is join
 	possibleBridgeManagement bool
 }
 
@@ -70,9 +71,10 @@ func NewRoomCache(app *App) *RoomCache {
 }
 
 func networkOf(userID id.UserID) (network string, isBot bool) {
-	localpart, _, _ := userID.Parse()
+	localpart := bridgeLocalpart(userID)
 	for _, n := range knownNetworks {
-		if localpart == n+"bot" {
+		// matrix-appservice-discord uses @_discord_bot and @_discord_<id>.
+		if localpart == n+"bot" || localpart == n+"_bot" {
 			return n, true
 		}
 		if strings.HasPrefix(localpart, n+"_") {
@@ -80,6 +82,12 @@ func networkOf(userID id.UserID) (network string, isBot bool) {
 		}
 	}
 	return "", false
+}
+
+// bridgeLocalpart normalizes a user ID's localpart for bridge namespace matching.
+func bridgeLocalpart(userID id.UserID) string {
+	localpart, _, _ := userID.Parse()
+	return strings.TrimLeft(strings.ToLower(localpart), "_")
 }
 
 func (rc *RoomCache) LoadAll(ctx context.Context) {
@@ -322,6 +330,9 @@ func (rc *RoomCache) roomInfo(roomID id.RoomID, state mautrix.RoomStateMap) *Roo
 		}
 		info.Members++
 		uid := id.UserID(stateKey)
+		if uid == me && c.Membership == event.MembershipJoin {
+			info.joined = true
+		}
 		if uid != me {
 			others = append(others, uid)
 		}
@@ -734,12 +745,21 @@ func (app *App) resolveRoomTarget(ctx context.Context, ref string) (roomTarget, 
 	if strings.HasPrefix(ref, "#") {
 		if err := app.checkRoomAlias(id.RoomAlias(ref)); err != nil {
 			// A joined room's own alias doesn't need a lookup that could create a portal.
+			// Canonical aliases aren't validated across servers, so require a unique claim.
+			var claims []id.RoomID
 			for _, r := range app.rooms.List() {
-				if r.Alias == ref {
-					return roomTarget{id: r.ID}, app.cfg.ExcludedRoomIDs.check(r.ID)
+				if r.joined && r.Alias == ref {
+					claims = append(claims, r.ID)
 				}
 			}
-			return roomTarget{}, err
+			switch len(claims) {
+			case 0:
+				return roomTarget{}, err
+			case 1:
+				return roomTarget{id: claims[0]}, app.cfg.ExcludedRoomIDs.check(claims[0])
+			default:
+				return roomTarget{}, fmt.Errorf("%d joined rooms claim alias %s; pass the room ID instead", len(claims), ref)
+			}
 		}
 		resp, err := app.cli.ResolveAlias(ctx, id.RoomAlias(ref))
 		if err != nil {

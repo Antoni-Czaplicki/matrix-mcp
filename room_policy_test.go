@@ -333,6 +333,47 @@ func TestBridgeNamespaces(t *testing.T) {
 	}
 }
 
+func TestCachedBridgeAlias(t *testing.T) {
+	ctx := context.Background()
+	app := &App{cfg: Config{ExcludedRoomIDs: roomExclusions{excludedRoom: {}}}, store: testStore(t), log: zerolog.Nop()}
+	app.rooms = NewRoomCache(app)
+	for roomID, info := range map[id.RoomID]*RoomInfo{
+		"!family:example.test":   {Alias: "#whatsapp_family:example.test", joined: true},
+		"!impostor:example.test": {Alias: "#whatsapp_family:example.test", joined: true},
+		"!left:example.test":     {Alias: "#whatsapp_left:example.test"},
+		"!unique:example.test":   {Alias: "#whatsapp_unique:example.test", joined: true},
+		excludedRoom:             {Alias: "#whatsapp_private:example.test", joined: true},
+	} {
+		info.ID = roomID
+		app.rooms.rooms[roomID] = info
+	}
+	if target, err := app.resolveRoomTarget(ctx, "#whatsapp_unique:example.test"); err != nil || target.id != "!unique:example.test" {
+		t.Fatalf("unique joined alias: %v, %v", target, err)
+	}
+	for alias, want := range map[string]string{
+		"#whatsapp_family:example.test":  "2 joined rooms claim",
+		"#whatsapp_left:example.test":    "pass the room ID",
+		"#whatsapp_private:example.test": "pass the room ID",
+	} {
+		if target, err := app.resolveRoomTarget(ctx, alias); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s resolved to %v, %v; want error containing %q", alias, target, err, want)
+		}
+	}
+}
+
+func TestUnderscoreBridgeUsers(t *testing.T) {
+	app := &App{}
+	if network, isBot := networkOf("@_discord_bot:example.test"); network != "discord" || !isBot || !app.isBridgeBot("@_discord_bot:example.test") {
+		t.Fatalf("@_discord_bot = %q, %v", network, isBot)
+	}
+	if network, isBot := networkOf("@_discord_123:example.test"); network != "discord" || isBot {
+		t.Fatalf("@_discord_123 = %q, %v", network, isBot)
+	}
+	if !app.isBridgeBot("@_metabot:example.test") || app.isBridgeBot("@_discord_123:example.test") {
+		t.Fatal("bridge bot detection should ignore leading underscores and skip ghosts")
+	}
+}
+
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -433,6 +474,8 @@ func TestRoomExclusionsMCP(t *testing.T) {
 		case req.Method == http.MethodPut && strings.HasPrefix(path, "rooms/!allowed:example.test/send/m.room.message/"):
 			writes.Add(1)
 			body = `{"event_id":"$sent"}`
+		case req.Method == http.MethodPost && path == "join/!ghosts:example.test" && len(req.URL.Query()["via"]) == 0:
+			body = `{"room_id":"!ghosts:example.test"}`
 		case req.Method == http.MethodPost && path == "join/!allowed:example.test" && req.URL.Query().Get("via") == "example.test":
 			body = `{"room_id":"!allowed:example.test"}`
 		default:
@@ -513,6 +556,11 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	call("send_message", map[string]any{"room": "Ghost group", "text": "!wa login"}, true)
 	call("send_message", map[string]any{"room": "Ghost group", "text": "> <@whatsapp_123:example.test> hi\n\n!wa login"}, true)
 	call("send_message", map[string]any{"room": "Ghost group", "text": "ordinary group message"}, false)
+	// A joined room's bridge alias resolves from the cache for sends and joins too.
+	call("send_message", map[string]any{"room": "#whatsapp_group:example.test", "text": "sent by alias"}, false)
+	if got := call("join_room", map[string]any{"room": "#whatsapp_group:example.test"}, false); !strings.Contains(got, "!ghosts:example.test") {
+		t.Fatalf("join_room by a joined room's alias: %s", got)
+	}
 
 	// Bridge bots and recognized ghosts can't be invited; other users can.
 	for _, user := range []string{"@slackbot:example.test", "@whatsapp_456:example.test", "@metabot:example.test", "@irc_nick:example.test"} {
@@ -540,8 +588,8 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	call("send_message", map[string]any{"room": allowedRoom, "text": "unprefixed command"}, true)
 	call("edit_message", map[string]any{"room": allowedRoom, "message_id": "$sent", "text": "command"}, true)
 	call("send_file", map[string]any{"room": allowedRoom, "base64_data": "eA=="}, true)
-	if got := writes.Load(); got != 2 {
-		t.Fatalf("Matrix sends = %d, want 2", got)
+	if got := writes.Load(); got != 3 {
+		t.Fatalf("Matrix sends = %d, want 3", got)
 	}
 
 	newEvent := func(room id.RoomID, eventID, body string) *event.Event {

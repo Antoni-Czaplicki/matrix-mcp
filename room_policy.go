@@ -182,8 +182,7 @@ func (app *App) checkInvitees(users []id.UserID) error {
 		return nil
 	}
 	for _, user := range users {
-		localpart, _, _ := user.Parse()
-		if inBridgeNamespace(localpart) || app.isBridgeBot(user) {
+		if inBridgeNamespace(bridgeLocalpart(user)) || app.isBridgeBot(user) {
 			return errBridgeInvitePolicy
 		}
 	}
@@ -194,8 +193,7 @@ func (app *App) isBridgeBot(user id.UserID) bool {
 	if _, known := networkOf(user); known {
 		return true
 	}
-	local, _, _ := user.Parse()
-	if local == "metabot" || local == "facebookbot" {
+	if local := bridgeLocalpart(user); local == "metabot" || local == "facebookbot" {
 		return true
 	}
 	_, configured := app.cfg.BridgeBotUserIDs[user]
