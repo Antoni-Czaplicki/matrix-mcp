@@ -49,6 +49,7 @@ The server needs a Matrix account, ideally on the same network as the homeserver
 | `PUBLIC_URL` | for OAuth | Public base URL, e.g. `https://matrix-mcp.example.com`. Enables OAuth for custom connectors in password mode |
 | `TZ` | | Time zone for date filters without an explicit offset, e.g. `Europe/Warsaw` |
 | `BACKFILL_PER_ROOM` | | Messages indexed per room on first start. Default 200 |
+| `ENABLED_TOOLS` | | Comma-separated tool names to offer, e.g. `send_message,read_messages`. Empty offers every tool |
 | `EXCLUDED_ROOM_IDS` | | Comma-separated, case-sensitive Matrix room IDs starting with `!`. Empty leaves all rooms available |
 | `BRIDGE_BOT_USER_IDS` | | Additional comma-separated bot Matrix user IDs to recognize when room exclusions are configured. Invalid IDs are rejected at startup |
 | `BRIDGE_COMMAND_PREFIXES` | | Additional comma-separated, case-insensitive command prefixes to block when room exclusions are configured, such as a custom prefix that doesn't start with `!` |
@@ -125,6 +126,10 @@ printf '%s\n' \
 ```
 
 Point `DATA_DIR` at the encrypted directory and give the service user ownership of it. In the Docker image that is UID 10001, for example `chown -R 10001:10001 encrypted`. Set `DATABASE_KEY` and `DATABASE_ENCRYPTION=required` in the service environment, keep the previous `PICKLE_KEY` and Matrix login settings, and restart. Confirm the device ID and a search result through MCP. For rollback, stop the service and restore the old directory and database settings. The original database, its sidecars, `source.db` and other plaintext backups each retain their existing sensitivity and need their own retention or disposal. SQLite may create WAL sidecars when it reads the original database or opens the working copy. Keep each database and its sidecars together.
+
+### Limiting tools
+
+Set `ENABLED_TOOLS=send_message,read_messages,wait_for_messages` and restart to offer only those tools. Clients can't list or call the others. Startup fails if a name doesn't exist or belongs to a tool that room exclusions turn off. The list applies to every client of the server and doesn't limit which rooms the enabled tools can use.
 
 ### Room exclusions
 

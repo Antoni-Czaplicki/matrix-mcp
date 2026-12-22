@@ -40,12 +40,10 @@ func errResult(err error) (*mcp.CallToolResult, any, error) {
 
 // tool registers a handler returning (value, error); errors become tool errors visible to the model.
 func tool[In any](s *mcp.Server, app *App, t *mcp.Tool, fn func(ctx context.Context, in In) (any, error)) {
-	if len(app.cfg.ExcludedRoomIDs) > 0 {
-		switch t.Name {
-		case "bridge_command", "matrix_api", "decrypt_events":
-			return
-		}
+	if !app.cfg.toolAvailable(t.Name) {
+		return
 	}
+	app.toolNames = append(app.toolNames, t.Name)
 	mcp.AddTool(s, t, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		if !app.ready.Load() && t.Name != "status" {
 			return errResult(errors.New("the Matrix client is still starting up (initial sync); try again in a few seconds"))

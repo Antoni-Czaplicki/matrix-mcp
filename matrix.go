@@ -29,6 +29,8 @@ type App struct {
 	store  *Store
 	rooms  *RoomCache
 
+	toolNames []string // registered MCP tools, set at startup
+
 	ready      atomic.Bool
 	starting   atomic.Bool
 	verified   atomic.Bool
