@@ -876,10 +876,7 @@ func registerTools(s *mcp.Server, app *App) {
 				case <-quiet:
 					return map[string]any{"network": network, "replies": replies}, nil
 				case <-deadline:
-					note := "stopped waiting; more replies may arrive later"
-					if app.cfg.toolAvailable("read_messages") {
-						note += " (read_messages on the management room)"
-					}
+					note := "stopped waiting; more replies may arrive later" + app.cfg.whenAvailable("read_messages", " (read_messages on the management room)")
 					return map[string]any{"network": network, "replies": replies, "note": note}, nil
 				case <-ctx.Done():
 					return nil, ctx.Err()

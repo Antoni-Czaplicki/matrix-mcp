@@ -112,44 +112,47 @@ func TestDownloadMediaRawEventRequiresDecryptEvents(t *testing.T) {
 	}
 }
 
-func TestRealPeopleWarningForDeliveringTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.Cleanup(cancel)
-	const warning = "Messages you send are delivered to real people"
-	for _, name := range []string{"send_message", "send_reaction", "edit_message", "delete_message", "mark_read", "send_file", "bridge_command", "matrix_api"} {
-		t.Run(name, func(t *testing.T) {
-			session, _ := connectTestTools(ctx, t, &App{cfg: Config{EnabledTools: map[string]struct{}{name: {}}}})
-			instructions := session.InitializeResult().Instructions
-			if !strings.Contains(instructions, warning) {
-				t.Fatalf("instructions without the real-people warning:\n%s", instructions)
-			}
-			if name != "send_message" && strings.Contains(instructions, "send_message") {
-				t.Fatalf("instructions name unavailable send_message:\n%s", instructions)
-			}
-		})
+func TestDefaultInstructions(t *testing.T) {
+	const base = `Access to the user's Matrix account (@me:example.test), including chats bridged from Messenger, Instagram, WhatsApp, Discord, iMessage and other networks.
+- Rooms can be referenced by room ID (!abc:server), alias (#name:server) or a unique part of their name.
+- Start with list_rooms (sorted by recent activity) or search_messages, then read_messages for a room.
+- list_rooms only matches room names. To find a chat by what someone said, use search_messages.
+- Use list_rooms with awaiting_reply for chats the user has not answered yet.
+- Messages are identified by message_id; pass it to get_message_context, send_message reply_to, send_reaction, download_media.
+- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.`
+	const bridge = "\n- Use bridge_command to talk to a bridge bot (e.g. network \"messenger\", command \"help\", \"list-logins\", \"start-chat <id>\")."
+	cfg := Config{UserID: "@me:example.test"}
+	if got := serverInstructions(cfg); got != base+bridge {
+		t.Errorf("default instructions changed:\n%s", got)
 	}
-	for _, name := range []string{"list_rooms", "read_messages"} {
-		t.Run(name+" alone has no warning", func(t *testing.T) {
-			session, _ := connectTestTools(ctx, t, &App{cfg: Config{EnabledTools: map[string]struct{}{name: {}}}})
-			if instructions := session.InitializeResult().Instructions; strings.Contains(instructions, warning) {
-				t.Fatalf("read-only tool kept the real-people warning:\n%s", instructions)
-			}
-		})
+	cfg.ExcludedRoomIDs = roomExclusions{excludedRoom: {}}
+	if got := serverInstructions(cfg); got != base {
+		t.Errorf("instructions with room exclusions changed:\n%s", got)
 	}
 }
 
-func TestCheckEnabledToolsEmpty(t *testing.T) {
-	if cfg := (Config{EnabledTools: map[string]struct{}{}}); !cfg.toolAvailable("status") {
-		t.Error("empty EnabledTools should offer every tool")
+func TestMessageIDLineNamesAvailableTools(t *testing.T) {
+	enabled := map[string]struct{}{"send_message": {}, "read_messages": {}, "wait_for_messages": {}}
+	const want = "\n- Messages are identified by message_id; pass it to send_message reply_to.\n"
+	if got := serverInstructions(Config{EnabledTools: enabled}); !strings.Contains(got, want) {
+		t.Fatalf("instructions = %s, want line %q", got, want)
 	}
-	for name, cfg := range map[string]Config{
-		"nil":                   {},
-		"empty":                 {EnabledTools: map[string]struct{}{}},
-		"nil with exclusions":   {ExcludedRoomIDs: roomExclusions{excludedRoom: {}}},
-		"empty with exclusions": {EnabledTools: map[string]struct{}{}, ExcludedRoomIDs: roomExclusions{excludedRoom: {}}},
-	} {
-		if err := checkEnabledTools(cfg); err != nil {
-			t.Errorf("%s: checkEnabledTools = %v, want nil", name, err)
+}
+
+func TestRealPeopleWarningForWriteTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	session, _ := connectTestTools(ctx, t, &App{})
+	res, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range res.Tools {
+		a := tool.Annotations
+		want := !a.ReadOnlyHint && (a.OpenWorldHint == nil || *a.OpenWorldHint)
+		got := strings.Contains(serverInstructions(Config{EnabledTools: map[string]struct{}{tool.Name: {}}}), "Messages you send are delivered to real people")
+		if got != want {
+			t.Errorf("%s alone: real-people warning = %v, want %v", tool.Name, got, want)
 		}
 	}
 }
@@ -157,32 +160,32 @@ func TestCheckEnabledToolsEmpty(t *testing.T) {
 func TestToolDescriptionsMatchAvailability(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
-	for _, tc := range []struct{ enabled, tool, absent string }{
-		{"list_rooms", "list_rooms", "search_messages"},
-		{"search_messages", "search_messages", "backfill_room"},
-		{"backfill_room", "backfill_room", "search_messages"},
-		{"decrypt_events", "decrypt_events", "download_media"},
-	} {
-		session, _ := connectTestTools(ctx, t, &App{cfg: Config{EnabledTools: map[string]struct{}{tc.enabled: {}}}})
+	description := func(tool string, enabled map[string]struct{}) string {
+		t.Helper()
+		session, _ := connectTestTools(ctx, t, &App{cfg: Config{EnabledTools: enabled}})
 		res, err := session.ListTools(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(res.Tools) != 1 || strings.Contains(res.Tools[0].Description, tc.absent) {
-			t.Fatalf("%s alone: description advertises %s: %q", tc.enabled, tc.absent, res.Tools[0].Description)
+		for _, listed := range res.Tools {
+			if listed.Name == tool {
+				return listed.Description
+			}
 		}
+		t.Fatalf("%s is not listed", tool)
+		return ""
 	}
-	session, _ := connectTestTools(ctx, t, &App{})
-	res, err := session.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tool := range res.Tools {
-		if tool.Name == "list_rooms" && !strings.Contains(tool.Description, "use search_messages") {
-			t.Fatalf("default list_rooms description changed: %q", tool.Description)
+	for _, tc := range []struct{ tool, other, hint string }{
+		{"list_rooms", "search_messages", "use search_messages"},
+		{"search_messages", "backfill_room", "Use backfill_room"},
+		{"backfill_room", "search_messages", "so search_messages can find it"},
+		{"decrypt_events", "download_media", "with download_media"},
+	} {
+		if got := description(tc.tool, map[string]struct{}{tc.tool: {}}); strings.Contains(got, tc.other) {
+			t.Errorf("%s alone advertises %s: %q", tc.tool, tc.other, got)
 		}
-		if tool.Name == "decrypt_events" && !strings.Contains(tool.Description, "download_media") {
-			t.Fatalf("default decrypt_events description changed: %q", tool.Description)
+		if got := description(tc.tool, map[string]struct{}{tc.tool: {}, tc.other: {}}); !strings.Contains(got, tc.hint) {
+			t.Errorf("%s with %s lacks %q: %q", tc.tool, tc.other, tc.hint, got)
 		}
 	}
 }

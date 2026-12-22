@@ -48,36 +48,34 @@ func (cfg Config) toolAvailable(name string) bool {
 	return enabled
 }
 
-// instructionLines are left out when a tool they mention is unavailable. A
-// line with any set is shown when any listed tool is available instead: the
-// real-people warning covers every tool that delivers content, a reaction, a
-// redaction, a read receipt, a file or a bridge command to other people,
-// and matrix_api, which can send arbitrary Matrix events.
-var instructionLines = []struct {
-	text  string
-	tools []string
-	any   bool
-}{
-	{text: "- Rooms can be referenced by room ID (!abc:server), alias (#name:server) or a unique part of their name."},
-	{text: "- Start with list_rooms (sorted by recent activity) or search_messages, then read_messages for a room.", tools: []string{"list_rooms", "search_messages", "read_messages"}},
-	{text: "- list_rooms only matches room names. To find a chat by what someone said, use search_messages.", tools: []string{"list_rooms", "search_messages"}},
-	{text: "- Use list_rooms with awaiting_reply for chats the user has not answered yet.", tools: []string{"list_rooms"}},
-	{text: "- Messages are identified by message_id; pass it to get_message_context, send_message reply_to, send_reaction, download_media.", tools: []string{"get_message_context", "send_message", "send_reaction", "download_media"}},
-	{text: "- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.", tools: []string{"send_message", "send_reaction", "edit_message", "delete_message", "mark_read", "send_file", "bridge_command", "matrix_api"}, any: true},
-	{text: "- Use bridge_command to talk to a bridge bot (e.g. network \"messenger\", command \"help\", \"list-logins\", \"start-chat <id>\").", tools: []string{"bridge_command"}},
-}
-
 func serverInstructions(cfg Config) string {
-	lines := []string{fmt.Sprintf("Access to the user's Matrix account (%s), including chats bridged from Messenger, Instagram, WhatsApp, Discord, iMessage and other networks.", cfg.UserID)}
-	for _, line := range instructionLines {
-		available := !slices.ContainsFunc(line.tools, func(name string) bool { return !cfg.toolAvailable(name) })
-		if line.any {
-			available = slices.ContainsFunc(line.tools, cfg.toolAvailable)
-		}
-		if available {
-			lines = append(lines, line.text)
+	lines := []string{
+		fmt.Sprintf("Access to the user's Matrix account (%s), including chats bridged from Messenger, Instagram, WhatsApp, Discord, iMessage and other networks.", cfg.UserID),
+		"- Rooms can be referenced by room ID (!abc:server), alias (#name:server) or a unique part of their name.",
+	}
+	unavailable := func(name string) bool { return !cfg.toolAvailable(name) }
+	add := func(text string, tools ...string) {
+		if !slices.ContainsFunc(tools, unavailable) {
+			lines = append(lines, text)
 		}
 	}
+	add("- Start with list_rooms (sorted by recent activity) or search_messages, then read_messages for a room.", "list_rooms", "search_messages", "read_messages")
+	add("- list_rooms only matches room names. To find a chat by what someone said, use search_messages.", "list_rooms", "search_messages")
+	add("- Use list_rooms with awaiting_reply for chats the user has not answered yet.", "list_rooms")
+	var byID []string
+	for _, use := range []string{"get_message_context", "send_message reply_to", "send_reaction", "download_media"} {
+		if name, _, _ := strings.Cut(use, " "); cfg.toolAvailable(name) {
+			byID = append(byID, use)
+		}
+	}
+	if len(byID) > 0 {
+		lines = append(lines, "- Messages are identified by message_id; pass it to "+strings.Join(byID, ", ")+".")
+	}
+	// Every tool annotated with writes() acts on other people.
+	if slices.ContainsFunc([]string{"send_message", "send_reaction", "edit_message", "delete_message", "mark_read", "send_file", "join_room", "leave_room", "invite_user", "remove_user", "create_room", "update_room", "bridge_command", "matrix_api"}, cfg.toolAvailable) {
+		lines = append(lines, "- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.")
+	}
+	add("- Use bridge_command to talk to a bridge bot (e.g. network \"messenger\", command \"help\", \"list-logins\", \"start-chat <id>\").", "bridge_command")
 	return strings.Join(lines, "\n")
 }
 

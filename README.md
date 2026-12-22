@@ -129,7 +129,9 @@ Point `DATA_DIR` at the encrypted directory and give the service user ownership 
 
 ### Limiting tools
 
-Set `ENABLED_TOOLS=send_message,read_messages,wait_for_messages` and restart to offer only those tools. Clients can't list or call the others. Startup fails if a name doesn't exist or belongs to a tool that room exclusions turn off. The list applies to every client of the server and doesn't limit which rooms the enabled tools can use. Nor does it limit everything an enabled tool can do: without `EXCLUDED_ROOM_IDS`, `send_message` can still send bridge-bot commands to a management room the account can post to, and `matrix_api` can call almost any Matrix endpoint as the account, including sending messages. Use `EXCLUDED_ROOM_IDS` for room and bridge restrictions.
+Set `ENABLED_TOOLS=send_message,read_messages,wait_for_messages` and restart to offer only those tools. Clients can't list or call the others. Startup fails if a name doesn't exist or belongs to a tool that room exclusions turn off. The list applies to every client of the server. It doesn't limit which rooms the enabled tools can use.
+
+It also doesn't limit everything an enabled tool can do. Without `EXCLUDED_ROOM_IDS`, `send_message` and `send_file` (through its caption or file name) can still send commands to bridge bots if the account has access to them. `matrix_api` can do almost everything the other tools do. `get_room` and `join_room` return a preview of the room's latest message. Use `EXCLUDED_ROOM_IDS` for room and bridge restrictions.
 
 ### Room exclusions
 
