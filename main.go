@@ -35,7 +35,7 @@ type Config struct {
 	DeviceName            string
 	BackfillPerRoom       int
 	PublicURL             string
-	EnabledTools          map[string]struct{} // nil = all tools
+	EnabledTools          map[string]struct{} // empty = all tools
 	ExcludedRoomIDs       roomExclusions
 	BridgeBotUserIDs      map[id.UserID]struct{}
 	BridgeCommandPrefixes []string
