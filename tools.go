@@ -40,12 +40,10 @@ func errResult(err error) (*mcp.CallToolResult, any, error) {
 
 // tool registers a handler returning (value, error); errors become tool errors visible to the model.
 func tool[In any](s *mcp.Server, app *App, t *mcp.Tool, fn func(ctx context.Context, in In) (any, error)) {
-	if len(app.cfg.ExcludedRoomIDs) > 0 {
-		switch t.Name {
-		case "bridge_command", "matrix_api", "decrypt_events":
-			return
-		}
+	if !app.cfg.toolAvailable(t.Name) {
+		return
 	}
+	app.toolNames = append(app.toolNames, t.Name)
 	mcp.AddTool(s, t, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		if !app.ready.Load() && t.Name != "status" {
 			return errResult(errors.New("the Matrix client is still starting up (initial sync); try again in a few seconds"))
@@ -171,12 +169,12 @@ type DownloadIn struct {
 	Room    string         `json:"room" jsonschema:"room ID, alias or unique part of the room name"`
 	EventID string         `json:"message_id" jsonschema:"image/video/audio/file message to download"`
 	Variant string         `json:"variant,omitempty" jsonschema:"for images: thumbnail (default, longest side 768 px, cheap) or full (original resolution)"`
-	Event   map[string]any `json:"event,omitempty" jsonschema:"optional raw event JSON to use instead of fetching message_id; only available without room exclusions"`
+	Event   map[string]any `json:"event,omitempty" jsonschema:"optional raw event JSON to use instead of fetching message_id; requires decrypt_events and is unavailable with room exclusions"`
 }
 
 type DecryptIn struct {
 	Room   string           `json:"room" jsonschema:"room ID, alias or unique part of the room name the events belong to"`
-	Events []map[string]any `json:"events" jsonschema:"raw Matrix events (as returned by matrix_api or the Synapse database), up to 500"`
+	Events []map[string]any `json:"events" jsonschema:"raw Matrix events (e.g. returned by the homeserver API or its database), up to 500"`
 }
 
 type JoinIn struct {
@@ -250,7 +248,7 @@ func registerTools(s *mcp.Server, app *App) {
 			}, nil
 		})
 
-	tool(s, app, &mcp.Tool{Name: "list_rooms", Description: "List joined rooms (chats) sorted by most recent activity, with network (messenger/instagram/whatsapp/discord/imessage), kind, unread counts, last message preview and last_sender_is_me. query matches room names only; to find a chat by its content use search_messages. Use awaiting_reply to find chats you have not answered.", Annotations: readOnly("List rooms")},
+	tool(s, app, &mcp.Tool{Name: "list_rooms", Description: "List joined rooms (chats) sorted by most recent activity, with network (messenger/instagram/whatsapp/discord/imessage), kind, unread counts, last message preview and last_sender_is_me. query matches room names only" + app.cfg.whenAvailable("search_messages", "; to find a chat by its content use search_messages") + ". Use awaiting_reply to find chats you have not answered.", Annotations: readOnly("List rooms")},
 		func(ctx context.Context, in ListRoomsIn) (any, error) {
 			limit := clamp(in.Limit, 50, 500)
 			after, before, err := timeRange(in.ActiveAfter, in.ActiveBefore)
@@ -384,7 +382,7 @@ func registerTools(s *mcp.Server, app *App) {
 			return map[string]any{"room": room.Name, "room_id": room.ID, "target": in.EventID, "messages": aggregate(msgs, false)}, nil
 		})
 
-	tool(s, app, &mcp.Tool{Name: "search_messages", Description: "Full-text search over decrypted message bodies of all rooms (the latest messages of every room plus anything read or backfilled), newest first. Use it to find a chat by something that was said (a link, name, keyword). Filter by sender, room and date range; with only sender set it lists that person's messages. Use backfill_room to index older history first.", Annotations: readOnly("Search messages")},
+	tool(s, app, &mcp.Tool{Name: "search_messages", Description: "Full-text search over decrypted message bodies of all rooms (the latest messages of every room plus anything read or backfilled), newest first. Use it to find a chat by something that was said (a link, name, keyword). Filter by sender, room and date range; with only sender set it lists that person's messages." + app.cfg.whenAvailable("backfill_room", " Use backfill_room to index older history first."), Annotations: readOnly("Search messages")},
 		func(ctx context.Context, in SearchIn) (any, error) {
 			if strings.TrimSpace(in.Query) == "" && strings.TrimSpace(in.Sender) == "" {
 				return nil, errors.New("query or sender is required")
@@ -421,7 +419,7 @@ func registerTools(s *mcp.Server, app *App) {
 			return map[string]any{"results": hits}, nil
 		})
 
-	tool(s, app, &mcp.Tool{Name: "backfill_room", Description: "Fetch and index older history of a room so search_messages can find it.", Annotations: &mcp.ToolAnnotations{Title: "Index room history", IdempotentHint: true, OpenWorldHint: ptr(false)}},
+	tool(s, app, &mcp.Tool{Name: "backfill_room", Description: "Fetch and index older history of a room" + app.cfg.whenAvailable("search_messages", " so search_messages can find it") + ".", Annotations: &mcp.ToolAnnotations{Title: "Index room history", IdempotentHint: true, OpenWorldHint: ptr(false)}},
 		func(ctx context.Context, in BackfillIn) (any, error) {
 			room, err := app.resolveRoom(ctx, in.Room)
 			if err != nil {
@@ -587,7 +585,7 @@ func registerTools(s *mcp.Server, app *App) {
 			return map[string]any{"message_id": resp.EventID, "filename": filename, "size": content.Info.Size}, nil
 		})
 
-	tool(s, app, &mcp.Tool{Name: "decrypt_events", Description: "Decrypt and parse raw Matrix events you already have (e.g. the original content of deleted messages recovered from the homeserver database) with this device's keys. Returns them as messages, in the given order; download their attachments with download_media and the raw event.", Annotations: readOnly("Decrypt events")},
+	tool(s, app, &mcp.Tool{Name: "decrypt_events", Description: "Decrypt and parse raw Matrix events you already have (e.g. the original content of deleted messages recovered from the homeserver database) with this device's keys. Returns them as messages, in the given order" + app.cfg.whenAvailable("download_media", "; download their attachments with download_media and the raw event") + ".", Annotations: readOnly("Decrypt events")},
 		func(ctx context.Context, in DecryptIn) (any, error) {
 			room, err := app.resolveRoom(ctx, in.Room)
 			if err != nil {
@@ -617,6 +615,9 @@ func registerTools(s *mcp.Server, app *App) {
 		func(ctx context.Context, in DownloadIn) (any, error) {
 			if in.Event != nil && len(app.cfg.ExcludedRoomIDs) > 0 {
 				return nil, errRawEventPolicy
+			}
+			if in.Event != nil && !app.cfg.toolAvailable("decrypt_events") {
+				return nil, errors.New("event parameter requires decrypt_events, which is not available")
 			}
 			room, err := app.resolveRoom(ctx, in.Room)
 			if err != nil {
@@ -875,7 +876,8 @@ func registerTools(s *mcp.Server, app *App) {
 				case <-quiet:
 					return map[string]any{"network": network, "replies": replies}, nil
 				case <-deadline:
-					return map[string]any{"network": network, "replies": replies, "note": "stopped waiting; more replies may arrive later (read_messages on the management room)"}, nil
+					note := "stopped waiting; more replies may arrive later" + app.cfg.whenAvailable("read_messages", " (read_messages on the management room)")
+					return map[string]any{"network": network, "replies": replies, "note": note}, nil
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}

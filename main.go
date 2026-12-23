@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -36,6 +35,7 @@ type Config struct {
 	DeviceName            string
 	BackfillPerRoom       int
 	PublicURL             string
+	EnabledTools          map[string]struct{} // empty = all tools
 	ExcludedRoomIDs       roomExclusions
 	BridgeBotUserIDs      map[id.UserID]struct{}
 	BridgeCommandPrefixes []string
@@ -67,6 +67,13 @@ func loadConfig() (Config, error) {
 	var err error
 	cfg.ExcludedRoomIDs, err = parseRoomExclusions(os.Getenv("EXCLUDED_ROOM_IDS"))
 	if err != nil {
+		return cfg, err
+	}
+	cfg.EnabledTools, err = parseEnabledTools(os.Getenv("ENABLED_TOOLS"))
+	if err != nil {
+		return cfg, err
+	}
+	if err = checkEnabledTools(cfg); err != nil {
 		return cfg, err
 	}
 	cfg.BridgeBotUserIDs, err = parseBridgeBotUserIDs(os.Getenv("BRIDGE_BOT_USER_IDS"))
@@ -145,15 +152,7 @@ func main() {
 		log.Fatal().Err(err).Msg("failed to start Matrix client")
 	}
 	go app.Run(ctx)
-
-	instructions := fmt.Sprintf(serverInstructions, cfg.UserID)
-	if len(cfg.ExcludedRoomIDs) == 0 {
-		instructions += "\n- Use bridge_command to talk to a bridge bot (e.g. network \"messenger\", command \"help\", \"list-logins\", \"start-chat <id>\")."
-	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "matrix-mcp", Title: "Matrix", Version: version}, &mcp.ServerOptions{
-		Instructions: instructions,
-	})
-	registerTools(server, app)
+	server := newMCPServer(app)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -187,11 +186,3 @@ func main() {
 	}
 	app.Close()
 }
-
-const serverInstructions = `Access to the user's Matrix account (%s), including chats bridged from Messenger, Instagram, WhatsApp, Discord, iMessage and other networks.
-- Rooms can be referenced by room ID (!abc:server), alias (#name:server) or a unique part of their name.
-- Start with list_rooms (sorted by recent activity) or search_messages, then read_messages for a room.
-- list_rooms only matches room names. To find a chat by what someone said, use search_messages.
-- Use list_rooms with awaiting_reply for chats the user has not answered yet.
-- Messages are identified by message_id; pass it to get_message_context, send_message reply_to, send_reaction, download_media.
-- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.`

@@ -792,7 +792,10 @@ func (app *App) resolveRoomTarget(ctx context.Context, ref string) (roomTarget, 
 	}
 	switch len(matches) {
 	case 0:
-		return roomTarget{}, fmt.Errorf("no room matches %q; use list_rooms to find it", ref)
+		if app.cfg.toolAvailable("list_rooms") {
+			return roomTarget{}, fmt.Errorf("no room matches %q; use list_rooms to find it", ref)
+		}
+		return roomTarget{}, fmt.Errorf("no room matches %q; pass the room ID or alias instead", ref)
 	case 1:
 		return roomTarget{id: matches[0].ID}, app.cfg.ExcludedRoomIDs.check(matches[0].ID)
 	}

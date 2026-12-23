@@ -234,8 +234,7 @@ func TestPurgeExcludedRoomWithoutMessages(t *testing.T) {
 // and a helper that calls a tool and checks whether it reported an error.
 func connectTestTools(ctx context.Context, t *testing.T, app *App) (*mcp.ClientSession, func(string, map[string]any, bool) string) {
 	t.Helper()
-	server := mcp.NewServer(&mcp.Implementation{Name: "matrix-mcp-test", Version: "test"}, nil)
-	registerTools(server, app)
+	server := newMCPServer(app)
 	st, ct := mcp.NewInMemoryTransports()
 	serverSession, err := server.Connect(ctx, st, nil)
 	if err != nil {
