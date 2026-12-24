@@ -361,27 +361,33 @@ func (o *OAuth) handleToken(w http.ResponseWriter, r *http.Request) {
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 			return
 		}
-		o.issueTokens(w, r.Context(), clientID)
+		o.issueTokens(w, r.Context(), clientID, "")
 	case "refresh_token":
-		hash := hashToken(f.Get("refresh_token"))
-		var owner string
-		var expires int64
-		err := o.db.QueryRow(r.Context(), `SELECT client_id, expires FROM mcp_oauth_tokens WHERE hash = $1 AND kind = 'refresh'`, hash).Scan(&owner, &expires)
-		if err != nil || owner != clientID || time.Now().Unix() > expires {
-			oauthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
-			return
-		}
-		_, _ = o.db.Exec(r.Context(), `DELETE FROM mcp_oauth_tokens WHERE hash = $1`, hash) // rotate
-		o.issueTokens(w, r.Context(), clientID)
+		o.issueTokens(w, r.Context(), clientID, f.Get("refresh_token"))
 	default:
 		oauthError(w, http.StatusBadRequest, "unsupported_grant_type", "use authorization_code or refresh_token")
 	}
 }
 
-func (o *OAuth) issueTokens(w http.ResponseWriter, ctx context.Context, clientID string) {
+var errInvalidRefreshToken = errors.New("refresh token is invalid or expired")
+
+// issueTokens stores and returns a new token pair. If oldRefresh is set, it is used up in
+// the same transaction: only one request can rotate it, and it stays valid if storing fails.
+func (o *OAuth) issueTokens(w http.ResponseWriter, ctx context.Context, clientID, oldRefresh string) {
 	access, refresh := randomToken(), randomToken()
 	now := time.Now()
 	err := o.db.DoTxn(ctx, nil, func(ctx context.Context) error {
+		if oldRefresh != "" {
+			res, err := o.db.Exec(ctx, `DELETE FROM mcp_oauth_tokens WHERE hash = $1 AND kind = 'refresh' AND client_id = $2 AND expires >= $3`, hashToken(oldRefresh), clientID, now.Unix())
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n != 1 {
+				return errInvalidRefreshToken
+			}
+		}
 		if _, err := o.db.Exec(ctx, `DELETE FROM mcp_oauth_tokens WHERE expires < $1`, now.Unix()); err != nil {
 			return err
 		}
@@ -391,7 +397,10 @@ func (o *OAuth) issueTokens(w http.ResponseWriter, ctx context.Context, clientID
 		_, err := o.db.Exec(ctx, `INSERT INTO mcp_oauth_tokens (hash, kind, client_id, expires) VALUES ($1, 'refresh', $2, $3)`, hashToken(refresh), clientID, now.Add(refreshTokenTTL).Unix())
 		return err
 	})
-	if err != nil {
+	if errors.Is(err, errInvalidRefreshToken) {
+		oauthError(w, http.StatusBadRequest, "invalid_grant", err.Error())
+		return
+	} else if err != nil {
 		oauthError(w, http.StatusInternalServerError, "server_error", "could not issue tokens")
 		return
 	}

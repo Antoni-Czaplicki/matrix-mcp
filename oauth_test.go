@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -133,5 +134,69 @@ func TestOAuthFlow(t *testing.T) {
 	}
 	if st, _ := token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {clientID}}); st != 400 {
 		t.Errorf("refresh tokens should rotate, old one still worked: %d", st)
+	}
+}
+
+func TestRefreshTokenRotationIsAtomic(t *testing.T) {
+	ctx, db := t.Context(), testDB(t)
+	o, err := NewOAuth(ctx, db, "https://mcp.example.test", "@me:example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh := func(token, client string) (int, string) {
+		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {client}}
+		r := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		o.handleToken(w, r)
+		var out struct {
+			Refresh string `json:"refresh_token"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out.Refresh
+	}
+	w := httptest.NewRecorder()
+	o.issueTokens(w, ctx, "client", "")
+	var issued struct {
+		Refresh string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &issued); err != nil || issued.Refresh == "" {
+		t.Fatalf("issue tokens: %v %s", err, w.Body)
+	}
+
+	// Another client can neither use nor revoke the token.
+	if code, _ := refresh(issued.Refresh, "other"); code != http.StatusBadRequest {
+		t.Errorf("another client's refresh: %d", code)
+	}
+	// When the new pair can't be stored, the old token stays valid.
+	if _, err := db.Exec(ctx, `CREATE TRIGGER fail BEFORE INSERT ON mcp_oauth_tokens BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := refresh(issued.Refresh, "client"); code != http.StatusInternalServerError {
+		t.Errorf("refresh with a failing database: %d", code)
+	}
+	if _, err := db.Exec(ctx, `DROP TRIGGER fail`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Of several simultaneous requests, exactly one rotates the token.
+	codes := make([]int, 8)
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Go(func() { codes[i], _ = refresh(issued.Refresh, "client") })
+	}
+	wg.Wait()
+	succeeded := 0
+	for _, code := range codes {
+		switch code {
+		case http.StatusOK:
+			succeeded++
+		case http.StatusBadRequest:
+		default:
+			t.Errorf("unexpected status %d", code)
+		}
+	}
+	if succeeded != 1 {
+		t.Errorf("%d of %d simultaneous refreshes succeeded, want 1", succeeded, len(codes))
 	}
 }
