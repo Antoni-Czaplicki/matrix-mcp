@@ -13,7 +13,6 @@ import (
 	"time"
 	_ "time/tzdata"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/id"
 )
@@ -147,33 +146,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	app, err := NewApp(ctx, cfg, log)
-	if err != nil {
-		log.Fatal().Err(err).Msg("failed to start Matrix client")
-	}
-	go app.Run(ctx)
-	server := newMCPServer(app)
+	svc := &service{}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		svc.run(ctx, cfg, log)
+	}()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if !app.ready.Load() {
-			http.Error(w, "starting", http.StatusServiceUnavailable)
-			return
-		}
-		_, _ = w.Write([]byte("ok"))
-	})
-	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
-	var oauth *OAuth
-	if cfg.PublicURL != "" {
-		if oauth, err = NewOAuth(ctx, app.db, cfg.PublicURL, app.cli.UserID.String(), app.verifyLogin); err != nil {
-			log.Fatal().Err(err).Msg("failed to set up OAuth")
-		}
-		oauth.Register(mux)
-		log.Info().Str("issuer", cfg.PublicURL).Msg("OAuth enabled for custom connectors")
-	}
-	mux.Handle("/mcp", requireAuth(cfg.BearerToken, oauth, mcpHandler))
-
-	httpServer := &http.Server{Addr: cfg.ListenAddr, Handler: mux, ReadHeaderTimeout: 15 * time.Second}
+	httpServer := &http.Server{Addr: cfg.ListenAddr, Handler: svc, ReadHeaderTimeout: 15 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -184,5 +164,5 @@ func main() {
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal().Err(err).Msg("HTTP server failed")
 	}
-	app.Close()
+	<-stopped
 }

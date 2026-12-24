@@ -21,7 +21,7 @@ runs:
           org.opencontainers.image.revision=${{ github.sha }}
     - name: smoke test runtime image
       # The shipped stage has no build tools. Check that its binary rejects an
-      # invalid key and opens SQLCipher storage until login fails.
+      # invalid key, opens SQLCipher storage and keeps running when login fails.
       shell: bash
       run: |
         set -u
@@ -39,9 +39,17 @@ runs:
         fi
         echo "$out"
         grep -q 'DATABASE_KEY must contain' <<< "$out"
-        if out=$(docker run --rm "${env_args[@]}" -e DATABASE_KEY="$(openssl rand -hex 32)" matrix-mcp 2>&1); then
-          echo "image started without a homeserver"
-          exit 1
-        fi
+        docker run -d --name smoke "${env_args[@]}" -e DATABASE_KEY="$(openssl rand -hex 32)" matrix-mcp
+        trap 'docker rm -f smoke > /dev/null' EXIT
+        for _ in $(seq 30); do
+          out=$(docker logs smoke 2>&1)
+          grep -q 'crypto init / login' <<< "$out" && break
+          sleep 1
+        done
         echo "$out"
         grep -q 'crypto init / login' <<< "$out"
+        # Without a homeserver it keeps running and says why it isn't ready.
+        docker exec smoke wget -qO- http://127.0.0.1:8080/livez
+        health=$(docker exec smoke wget -S -O- http://127.0.0.1:8080/healthz 2>&1 || true)
+        echo "$health"
+        grep -q ' 503 ' <<< "$health"

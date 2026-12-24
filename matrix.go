@@ -57,8 +57,7 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 		return nil, err
 	}
 	userID := id.UserID(cfg.UserID)
-	localpart, _, err := userID.Parse()
-	if err != nil {
+	if _, _, err := userID.Parse(); err != nil {
 		return nil, fmt.Errorf("invalid MATRIX_USER_ID: %w", err)
 	}
 	tokenMode := cfg.AccessToken != ""
@@ -93,17 +92,17 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 	} else if err = store.CheckMatrixDevice(ctx, userID, cli.DeviceID); err != nil {
 		return nil, fmt.Errorf("bind store to Matrix device: %w", err)
 	}
+	if !tokenMode {
+		if err = passwordLogin(ctx, cli, store, cfg, log); err != nil {
+			return nil, fmt.Errorf("crypto init / login: %w", err)
+		}
+	}
+	if err = reconcileDeviceKeys(ctx, cli, store, cfg.PickleKey, log); err != nil {
+		return nil, fmt.Errorf("restore device keys: %w", err)
+	}
 	helper, err := cryptohelper.NewCryptoHelper(cli, []byte(cfg.PickleKey), db)
 	if err != nil {
 		return nil, err
-	}
-	if !tokenMode {
-		helper.LoginAs = &mautrix.ReqLogin{
-			Type:                     mautrix.AuthTypePassword,
-			Identifier:               mautrix.UserIdentifier{Type: mautrix.IdentifierTypeUser, User: localpart},
-			Password:                 cfg.Password,
-			InitialDeviceDisplayName: cfg.DeviceName,
-		}
 	}
 	app := &App{cfg: cfg, log: log, cli: cli, crypto: helper, db: db, store: store, waiters: map[int]*waiter{}}
 	helper.DecryptErrorCallback = func(evt *event.Event, err error) {
@@ -199,17 +198,21 @@ func (app *App) refreshKeyBackup(ctx context.Context, force bool) error {
 	return nil
 }
 
-func (app *App) Run(ctx context.Context) {
+// Run syncs until ctx ends or the homeserver rejects the session.
+func (app *App) Run(ctx context.Context) error {
 	go app.periodic(ctx)
-	for ctx.Err() == nil {
+	for {
 		err := app.cli.SyncWithContext(ctx)
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
+		}
+		if errors.Is(err, mautrix.MUnknownToken) {
+			return fmt.Errorf("sync: %w", err)
 		}
 		app.log.Error().Err(err).Msg("sync stopped, retrying in 10s")
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		case <-time.After(10 * time.Second):
 		}
 	}

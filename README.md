@@ -39,10 +39,10 @@ The server needs a Matrix account, ideally on the same network as the homeserver
 | --- | --- | --- |
 | `MATRIX_HOMESERVER` | | Homeserver URL. Default `http://matrix-synapse:8008` |
 | `MATRIX_USER_ID` | yes | e.g. `@me:example.com` |
-| `MATRIX_PASSWORD` | one of these | Logs into the Matrix account and reuses the device from the crypto store on subsequent starts |
+| `MATRIX_PASSWORD` | one of these | Logs into the Matrix account. Later starts reuse the saved session, or log in to the same device if the homeserver no longer accepts it |
 | `MATRIX_ACCESS_TOKEN` | one of these | Access token for a dedicated Matrix device, for example a [MAS compatibility token](https://element-hq.github.io/matrix-authentication-service/reference/cli/manage.html#manage-issue-compatibility-token) |
 | `MATRIX_RECOVERY_KEY` | | Recovery (SSSS) key. Verifies the device and imports the key backup so old messages decrypt |
-| `PICKLE_KEY` | yes | Protects Matrix crypto objects. Keep the same value to preserve the device |
+| `PICKLE_KEY` | yes | Protects Matrix crypto objects and the saved Matrix session. Keep the same value to preserve the device |
 | `DATABASE_ENCRYPTION` | | Set to `required` to make startup fail when `DATABASE_KEY` is missing |
 | `DATABASE_KEY` | for encrypted storage | Independent 32-byte random key encoded as 64 hex characters. Setting it enables SQLCipher |
 | `MCP_BEARER_TOKEN` | yes | Static client token, at least 32 characters |
@@ -64,6 +64,13 @@ docker run -d --name matrix-mcp -p 8080:8080 -v matrix-mcp-data:/data \
 ```
 
 Put it behind HTTPS. Keep the `/data` volume: it holds the device keys, the crypto store and the search index.
+
+### Health checks
+
+- `/healthz` returns 200 once the server is ready to answer. Until then it returns 503 with the reason, such as a rate-limited login or an unreachable homeserver. Use it for monitoring.
+- `/livez` returns 200 while the process runs. Use it for container health checks that restart the service, as the Docker image does.
+
+When Matrix login or encryption setup fails, the server keeps running and tries again after 10 seconds, then waits longer each time, up to 5 minutes or the homeserver's `retry_after_ms`. If the homeserver has lost the keys of the server's device, for example because the device was removed, the server publishes the same keys again and verifies the device with `MATRIX_RECOVERY_KEY` if set.
 
 ### Homeservers with password login disabled
 
