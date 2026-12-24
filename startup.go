@@ -118,6 +118,7 @@ func newHandler(ctx context.Context, app *App) (http.Handler, error) {
 		oauth.Register(mux)
 		app.log.Info().Str("issuer", app.cfg.PublicURL).Msg("OAuth enabled for custom connectors")
 	}
+	app.uploads.Register(mux)
 	mux.Handle("/mcp", requireAuth(app.cfg.BearerToken, oauth, mcpHandler))
 	return mux, nil
 }
