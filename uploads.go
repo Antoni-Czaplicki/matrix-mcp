@@ -217,10 +217,10 @@ func (u *uploads) handle(w http.ResponseWriter, r *http.Request) {
 	mime, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 	stored := u.finish(id, f, data, filename, strings.TrimSpace(mime), err)
 	switch {
-	case err != nil:
-		http.Error(w, "the upload was interrupted; try again", http.StatusBadRequest)
 	case !stored:
 		http.Error(w, "this upload link has expired", http.StatusNotFound)
+	case err != nil:
+		http.Error(w, "the upload was interrupted; try again", http.StatusBadRequest)
 	default:
 		writeJSON(w, http.StatusCreated, map[string]any{"upload_id": id, "filename": filename, "size": size})
 	}

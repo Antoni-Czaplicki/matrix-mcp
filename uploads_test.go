@@ -260,6 +260,32 @@ func TestStalledUploadEndsWithItsLink(t *testing.T) {
 	t.Fatal("a stalled upload keeps its memory")
 }
 
+func TestInterruptedUploadAfterExpiry(t *testing.T) {
+	u := &uploads{}
+	id, err := u.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPut, "/upload/"+id, expiringReader{u, id})
+	r.ContentLength = 10
+	w := httptest.NewRecorder()
+	uploadHandler(u).ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "expired") || u.held != 0 {
+		t.Fatalf("%d %s, %d bytes held, want 404 and nothing held", w.Code, w.Body, u.held)
+	}
+}
+
+// expiringReader ends early, after its link has expired.
+type expiringReader struct {
+	u  *uploads
+	id string
+}
+
+func (e expiringReader) Read([]byte) (int, error) {
+	e.u.remove(e.id)
+	return 0, io.ErrUnexpectedEOF
+}
+
 func TestUploadedName(t *testing.T) {
 	for raw, want := range map[string]string{
 		"photo.jpg": "photo.jpg", "kartka świąteczna.jpg": "kartka świąteczna.jpg", "img[1] {a}.jpg": "img[1] {a}.jpg",
