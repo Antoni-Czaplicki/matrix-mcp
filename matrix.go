@@ -236,6 +236,7 @@ func (app *App) periodic(ctx context.Context) {
 }
 
 func (app *App) Close() {
+	app.uploads.clear()
 	_ = app.crypto.Close()
 }
 

@@ -6,8 +6,10 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -32,6 +34,8 @@ type upload struct {
 	filename string
 	mime     string
 	sent     bool
+	expires  time.Time
+	expiry   *time.Timer
 }
 
 // uploads holds files that clients send over plain HTTP for a later send_file
@@ -49,6 +53,7 @@ type uploads struct {
 func (u *uploads) create() (string, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.dropSent(func() bool { return len(u.files) < maxUploadLinks })
 	if len(u.files) >= maxUploadLinks {
 		return "", errors.New("too many open upload links; wait a few minutes for older ones to expire")
 	}
@@ -56,61 +61,85 @@ func (u *uploads) create() (string, error) {
 		u.files = map[string]*upload{}
 	}
 	id := randomToken()
-	u.files[id] = &upload{}
-	time.AfterFunc(uploadLifetime, func() { u.remove(id) })
+	u.files[id] = &upload{
+		expires: time.Now().Add(uploadLifetime),
+		expiry:  time.AfterFunc(uploadLifetime, func() { u.remove(id) }),
+	}
 	return id, nil
 }
 
 func (u *uploads) remove(id string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if f := u.files[id]; f != nil {
+	u.drop(id)
+}
+
+// drop deletes an upload. u.mu must be held. The space of a file that is still
+// being received stays reserved until finish, because its memory is in use.
+func (u *uploads) drop(id string) {
+	f := u.files[id]
+	if f == nil {
+		return
+	}
+	f.expiry.Stop()
+	if f.state != uploadReceiving {
 		u.held -= f.reserved
-		delete(u.files, id)
+	}
+	delete(u.files, id)
+}
+
+// dropSent deletes files that were already sent until there is enough room.
+// They are only kept in case they go to another room.
+func (u *uploads) dropSent(enough func() bool) {
+	for id, f := range u.files {
+		if enough() {
+			return
+		}
+		if f.sent {
+			u.drop(id)
+		}
 	}
 }
 
-// begin reserves space for a file of the given size.
-func (u *uploads) begin(id string, size int64) (status int, err error) {
+// clear drops everything when the Matrix client stops.
+func (u *uploads) clear() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	f := u.files[id]
+	for id := range u.files {
+		u.drop(id)
+	}
+}
+
+// begin reserves space for a file of the given size. Every successful call needs a call of finish.
+func (u *uploads) begin(id string, size int64) (f *upload, status int, err error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	f = u.files[id]
 	switch {
 	case f == nil:
-		return http.StatusNotFound, errors.New("this upload link doesn't exist or has expired")
+		return nil, http.StatusNotFound, errors.New("this upload link doesn't exist or has expired")
 	case f.state != uploadWaiting:
-		return http.StatusConflict, errors.New("this upload link has already been used")
+		return nil, http.StatusConflict, errors.New("this upload link has already been used")
 	}
-	// Files that were already sent are only kept in case they go to another room.
-	for other, old := range u.files {
-		if u.held+size <= maxUploadsHeld {
-			break
-		}
-		if old.sent {
-			u.held -= old.reserved
-			delete(u.files, other)
-		}
-	}
+	u.dropSent(func() bool { return u.held+size <= maxUploadsHeld })
 	if u.held+size > maxUploadsHeld {
-		return http.StatusServiceUnavailable, errors.New("too many files are waiting to be sent; send them or try again in a few minutes")
+		return nil, http.StatusServiceUnavailable, errors.New("too many files are waiting to be sent; send them or try again in a few minutes")
 	}
 	f.state, f.reserved = uploadReceiving, size
 	u.held += size
-	return 0, nil
+	return f, 0, nil
 }
 
-// finish stores the received file. With an error, the link can be used again.
-func (u *uploads) finish(id string, data []byte, filename, mime string, err error) bool {
+// finish stores the received file. After an error the link can be used again.
+// It returns false if the link has expired in the meantime.
+func (u *uploads) finish(id string, f *upload, data []byte, filename, mime string, err error) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	f := u.files[id]
-	if f == nil { // expired in the meantime
-		return false
-	}
-	if err != nil {
+	expired := u.files[id] != f
+	if expired || err != nil {
 		u.held -= f.reserved
 		f.state, f.reserved = uploadWaiting, 0
-		return true
+		return !expired
 	}
 	f.state, f.data, f.filename, f.mime = uploadStored, data, filename, mime
 	return true
@@ -123,7 +152,7 @@ func (u *uploads) get(id string) (data []byte, filename, mime string, err error)
 	f := u.files[id]
 	switch {
 	case f == nil:
-		return nil, "", "", errors.New("unknown or expired upload_id; create a new one with create_upload")
+		return nil, "", "", errors.New("unknown or expired upload_id; the file has to be uploaded again")
 	case f.state != uploadStored:
 		return nil, "", "", errors.New("no file has been uploaded for this upload_id yet; PUT it to the upload link first")
 	}
@@ -135,6 +164,22 @@ func (u *uploads) markSent(id string) {
 	defer u.mu.Unlock()
 	if f := u.files[id]; f != nil {
 		f.sent = true
+	}
+}
+
+// uploadedName makes a plain file name out of the path that the client asked for.
+func uploadedName(raw string) string {
+	raw = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(strings.ReplaceAll(raw, `\`, "/"), ""))
+	switch name := path.Base(raw); name {
+	case ".", "..", "/":
+		return ""
+	default:
+		return name
 	}
 }
 
@@ -159,19 +204,18 @@ func (u *uploads) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if status, err := u.begin(id, size); err != nil {
+	f, status, err := u.begin(id, size)
+	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	// A stalled upload must not keep its reserved space for longer than the link lives.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(uploadLifetime))
+	// A stalled upload must not keep its space for longer than the link lives.
+	_ = http.NewResponseController(w).SetReadDeadline(f.expires)
 	data := make([]byte, size)
-	_, err := io.ReadFull(r.Body, data)
-	filename := ""
-	if name := r.PathValue("filename"); name != "" {
-		filename = path.Base(name)
-	}
-	stored := u.finish(id, data, filename, r.Header.Get("Content-Type"), err)
+	_, err = io.ReadFull(r.Body, data)
+	filename := uploadedName(r.PathValue("filename"))
+	mime, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	stored := u.finish(id, f, data, filename, strings.TrimSpace(mime), err)
 	switch {
 	case err != nil:
 		http.Error(w, "the upload was interrupted; try again", http.StatusBadRequest)

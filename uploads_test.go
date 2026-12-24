@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -147,34 +150,38 @@ func TestUploadRejects(t *testing.T) {
 
 func TestUploadLimits(t *testing.T) {
 	u := &uploads{}
-	begin := func() (string, int) {
+	begin := func() (string, *upload, int) {
 		t.Helper()
 		id, err := u.create()
 		if err != nil {
 			t.Fatal(err)
 		}
-		status, _ := u.begin(id, maxUploadBytes)
-		return id, status
+		f, status, _ := u.begin(id, maxUploadBytes)
+		return id, f, status
 	}
-	first, _ := begin()
-	second, _ := begin()
-	if _, status := begin(); status != http.StatusServiceUnavailable {
+	first, firstFile, _ := begin()
+	second, secondFile, _ := begin()
+	if _, _, status := begin(); status != http.StatusServiceUnavailable {
 		t.Fatalf("upload beyond the memory limit: %d, want 503", status)
 	}
-	u.finish(first, []byte("x"), "", "", nil)
+	u.finish(first, firstFile, []byte("x"), "", "", nil)
 	u.markSent(first)
-	if _, status := begin(); status != 0 {
+	_, _, status := begin()
+	if status != 0 {
 		t.Fatalf("a sent file must make room for a new one: %d", status)
 	}
 	if _, _, _, err := u.get(first); err == nil {
 		t.Fatal("the sent file should be gone")
 	}
-	u.remove(second) // as the timer does
+	u.remove(second) // as the timer does, while the file is still arriving
+	if _, _, status := begin(); status != http.StatusServiceUnavailable {
+		t.Fatalf("memory of an unfinished upload was given away: %d, want 503", status)
+	}
+	if u.finish(second, secondFile, []byte("x"), "", "", nil) {
+		t.Fatal("an upload that ends after the link expired must be refused")
+	}
 	if u.held != maxUploadBytes {
 		t.Fatalf("held = %d, want %d", u.held, maxUploadBytes)
-	}
-	if u.finish(second, []byte("x"), "", "", nil) {
-		t.Fatal("an upload that ends after the link expired must be refused")
 	}
 	for len(u.files) < maxUploadLinks {
 		if _, err := u.create(); err != nil {
@@ -183,6 +190,16 @@ func TestUploadLimits(t *testing.T) {
 	}
 	if _, err := u.create(); err == nil {
 		t.Fatal("the number of open links must be limited")
+	}
+	for _, f := range u.files {
+		f.sent = f.state == uploadWaiting
+	}
+	if _, err := u.create(); err != nil {
+		t.Fatalf("links of sent files must make room: %v", err)
+	}
+	u.clear()
+	if len(u.files) != 0 {
+		t.Fatalf("%d links left after clear", len(u.files))
 	}
 }
 
@@ -206,5 +223,100 @@ func TestUploadHintsFollowEnabledTools(t *testing.T) {
 				t.Errorf("create_upload enabled = %v, but the text says: %s", enabled, text)
 			}
 		}
+	}
+}
+
+func TestStalledUploadEndsWithItsLink(t *testing.T) {
+	u := &uploads{}
+	srv := httptest.NewServer(uploadHandler(u))
+	t.Cleanup(srv.Close)
+	id, err := u.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.files[id].expires = time.Now().Add(200 * time.Millisecond)
+	body, w := io.Pipe()
+	t.Cleanup(func() { _ = w.Close() })
+	go func() { _, _ = w.Write([]byte("x")) }()
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/upload/"+id, body)
+	req.ContentLength = 1 << 20
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("stalled upload: %d, want 400", resp.StatusCode)
+		}
+	}
+	for range 100 { // the client may see the closed connection first
+		u.mu.Lock()
+		held := u.held
+		u.mu.Unlock()
+		if held == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("a stalled upload keeps its memory")
+}
+
+func TestUploadedName(t *testing.T) {
+	for raw, want := range map[string]string{
+		"photo.jpg": "photo.jpg", "kartka świąteczna.jpg": "kartka świąteczna.jpg", "img[1] {a}.jpg": "img[1] {a}.jpg",
+		"": "", "..": "", "a/..": "", "../../x.jpg": "x.jpg", `..\evil.exe`: "evil.exe", "a\x00b\n.jpg": "ab.jpg", "a\xff.jpg": "a.jpg",
+	} {
+		if got := uploadedName(raw); got != want {
+			t.Errorf("uploadedName(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestUploadContentType(t *testing.T) {
+	u := &uploads{}
+	id, err := u.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPut, "/upload/"+id+"/photo", strings.NewReader("\xff\xd8\xff\xe0"))
+	r.Header.Set("Content-Type", "application/octet-stream; charset=binary")
+	uploadHandler(u).ServeHTTP(httptest.NewRecorder(), r)
+	if _, _, mime, err := (&App{uploads: uploads{files: u.files}}).loadFile(context.Background(), SendFileIn{UploadID: id}); err != nil || mime != "image/jpeg" {
+		t.Fatalf("type = %q, %v, want image/jpeg", mime, err)
+	}
+}
+
+// The command that create_upload returns has to work with awkward file names and show the server's error.
+func TestUploadCommand(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	app := enabledToolsTestApp(t, Config{})
+	srv := httptest.NewServer(uploadHandler(&app.uploads))
+	t.Cleanup(srv.Close)
+	app.cfg.PublicURL = srv.URL
+	_, call := connectTestTools(ctx, t, app)
+	name := "img[1] {a,b} żółć #1.jpg"
+	file := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(file, []byte("picture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var link struct {
+		UploadID string `json:"upload_id"`
+		Command  string `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(call("create_upload", map[string]any{}, false)), &link); err != nil {
+		t.Fatal(err)
+	}
+	command := strings.Replace(link.Command, "/path/to/file", file, 1)
+	if out, err := exec.CommandContext(ctx, "sh", "-c", command).CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v: %s", command, err, out)
+	}
+	if data, got, _, err := app.uploads.get(link.UploadID); err != nil || got != name || string(data) != "picture" {
+		t.Fatalf("stored %q as %q (%v)", data, got, err)
+	}
+	if out, err := exec.CommandContext(ctx, "sh", "-c", command).CombinedOutput(); err == nil || !strings.Contains(string(out), "already been used") {
+		t.Fatalf("second upload: %v: %s", err, out)
 	}
 }

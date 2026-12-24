@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -560,7 +561,7 @@ func registerTools(s *mcp.Server, app *App) {
 			} else {
 				out["upload_url"] = link
 			}
-			out["command"] = "curl -fsS -T '/path/to/file' '" + link + "'"
+			out["command"] = "curl -g -sS --fail-with-body -T '/path/to/file' '" + link + "'"
 			return out, nil
 		})
 
@@ -587,7 +588,8 @@ func registerTools(s *mcp.Server, app *App) {
 			uploadMime := mime
 			if room.Encrypted {
 				file := attachment.NewEncryptedFile()
-				data = file.Encrypt(data) // not in place: an upload can be sent again
+				data = bytes.Clone(data) // an upload can be sent again
+				file.EncryptInPlace(data)
 				uploadMime = "application/octet-stream"
 				up, err := app.cli.UploadBytes(ctx, data, uploadMime)
 				if err != nil {
