@@ -67,10 +67,20 @@ Put it behind HTTPS. Keep the `/data` volume: it holds the device keys, the cryp
 
 ### Health checks
 
-- `/healthz` returns 200 once the server is ready to answer. Until then it returns 503 with the reason, such as a rate-limited login or an unreachable homeserver. Use it for monitoring.
+- `/healthz` returns 200 once the server is ready to answer. Until then it returns 503 with the reason, such as a rate-limited login or an unreachable homeserver.
 - `/livez` returns 200 while the process runs. Use it for container health checks that restart the service, as the Docker image does.
 
+**Monitor `/healthz`** from outside, for example with an uptime checker, and alert when it isn't 200 for 10 minutes. A server that can't log in keeps running on purpose, so `docker ps` and Swarm show its container as healthy. The reason is in the response and every failed attempt is logged as an error.
+
 When Matrix login or encryption setup fails, the server keeps running and tries again after 10 seconds, then waits longer each time, up to 5 minutes or the homeserver's `retry_after_ms`. If the homeserver has lost the keys of the server's device, for example because the device was removed, the server publishes the same keys again and verifies the device with `MATRIX_RECOVERY_KEY` if set.
+
+### One instance per data directory
+
+Two servers with the same Matrix device would publish clashing encryption keys, and some messages would then not decrypt. The server therefore locks `DATA_DIR/matrix-mcp.lock` before it opens anything else there. A second instance answers `/livez`, reports on `/healthz` that it is waiting, and takes over within a second after the first one ends. The lock ends with the process, also after a crash, so never delete the file.
+
+Deployments that start the new container before stopping the old one work: the new one passes its health check while it waits. MCP requests that reach it before it has taken over get a 503. When updating from a version without the lock, stop the old container first.
+
+Keep `/data` on a local volume. The lock works between containers on the same host, but don't rely on it, or on SQLite, on network storage shared between hosts.
 
 ### Homeservers with password login disabled
 

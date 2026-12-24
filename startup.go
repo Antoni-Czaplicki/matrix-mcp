@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -29,6 +30,8 @@ type service struct {
 	reason  string // why there is no app; empty while starting
 	app     *App
 	handler http.Handler
+
+	lock *os.File // data directory lock, held until the process ends
 }
 
 func (s *service) set(app *App, handler http.Handler, reason string) {
@@ -59,7 +62,11 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // run keeps a Matrix client running until ctx ends, waiting longer after each failure.
+// It starts once no other instance uses the data directory.
 func (s *service) run(ctx context.Context, cfg Config, log zerolog.Logger) {
+	if !s.waitForLock(ctx, cfg.DataDir, log) {
+		return
+	}
 	for failures := 0; ctx.Err() == nil; {
 		started := time.Now()
 		err := s.runOnce(ctx, cfg, log)

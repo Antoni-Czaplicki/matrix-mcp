@@ -33,13 +33,19 @@ type passwordHomeserver struct {
 	logins       int
 	loginDevices []id.DeviceID
 	uploaded     []string // Ed25519 key of every device key upload
+	requests     int
+	syncing      int // open long polls
 }
 
 func newPasswordHomeserver(t *testing.T) *passwordHomeserver {
 	hs := &passwordHomeserver{}
 	hs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hs.longPoll(r) {
+			return
+		}
 		hs.mu.Lock()
 		defer hs.mu.Unlock()
+		hs.requests++
 		w.Header().Set("Content-Type", "application/json")
 		fail := func(status int, body string) {
 			w.WriteHeader(status)
@@ -84,6 +90,12 @@ func newPasswordHomeserver(t *testing.T) *passwordHomeserver {
 				hs.uploaded = append(hs.uploaded, upload.DeviceKeys.Keys.GetEd25519(testDevice).String())
 			}
 			_, _ = io.WriteString(w, `{"one_time_key_counts":{"signed_curve25519":50}}`)
+		case "/sync":
+			_, _ = io.WriteString(w, `{"next_batch":"s1"}`)
+		case "/joined_rooms":
+			_, _ = io.WriteString(w, `{"joined_rooms":[]}`)
+		case "/user/" + testUser.String() + "/filter":
+			_, _ = io.WriteString(w, `{"filter_id":"1"}`)
 		default:
 			t.Errorf("unexpected Matrix request %s %s", r.Method, r.URL.Path)
 			fail(http.StatusNotFound, `{}`)
@@ -91,6 +103,17 @@ func newPasswordHomeserver(t *testing.T) *passwordHomeserver {
 	}))
 	t.Cleanup(hs.Close)
 	return hs
+}
+
+// longPoll holds a repeated sync request open until the client goes away.
+func (hs *passwordHomeserver) longPoll(r *http.Request) bool {
+	if !strings.HasSuffix(r.URL.Path, "/sync") || r.URL.Query().Get("timeout") == "0" {
+		return false
+	}
+	hs.change(func() { hs.syncing++ })
+	<-r.Context().Done()
+	hs.change(func() { hs.syncing-- })
+	return true
 }
 
 // change edits the homeserver's state between requests.
@@ -233,7 +256,7 @@ func TestServiceReportsWhyItIsNotReady(t *testing.T) {
 		defer close(done)
 		svc.run(t.Context(), cfg, zerolog.Nop())
 	}()
-	t.Cleanup(func() { <-done })
+	t.Cleanup(func() { <-done; svc.unlock() })
 	var code int
 	var body string
 	for range 200 {
