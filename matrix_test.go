@@ -125,8 +125,8 @@ func TestNewAppWithMatrixAccessToken(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if queries != 3 || uploads != 1 {
-		t.Errorf("expected three key queries and one successful upload, got %d queries and %d successful uploads", queries, uploads)
+	if queries != 4 || uploads != 1 {
+		t.Errorf("expected four key queries and one successful upload, got %d queries and %d successful uploads", queries, uploads)
 	}
 }
 

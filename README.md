@@ -22,12 +22,15 @@ It logs in as its own Matrix device, decrypts messages, and keeps a local full-t
 | `backfill_room` | Index older history of a room |
 | `wait_for_messages` | Long-poll for new incoming messages |
 | `send_message` | Markdown or plain text, with replies and threads |
+| `create_upload` | A link for uploading one file from the client's computer, for `send_file` |
 | `send_file`, `send_reaction`, `edit_message`, `delete_message`, `mark_read` | Messaging |
 | `download_media` | Decrypt and return attachments. Images come inline as a 768 px thumbnail by default (`variant: full` for the original); audio also inline |
 | `decrypt_events` | Decrypt raw events you already have, e.g. the originals of deleted messages from the homeserver database; `download_media` also takes such a raw `event` |
 | `join_room`, `leave_room`, `invite_user`, `remove_user`, `create_room`, `update_room` | Room management, including tags |
 | `bridge_command` | Send a command to a bridge bot (`help`, `list-logins`, `search`, `start-chat`, …) and collect its replies |
 | `matrix_api` | Raw client-server or Synapse admin API call |
+
+The server can't read files on the computer of whoever uses it, and it usually can't reach addresses in their network. To send a local file, `create_upload` returns a link and a `curl` command. The link takes one file of up to 50 MB with a `PUT` request and expires after 15 minutes. `send_file` then sends the file by its `upload_id`, also to several rooms. Uploaded files stay in memory, at most 100 MB together, and are gone when the link expires or the server restarts. Anyone who has the link can upload its one file, but can't read anything or send messages.
 
 Rooms can be referenced by ID, alias or a unique part of their name. Read-only tools carry `readOnlyHint`; sending and deleting tools are marked as writes.
 
@@ -39,10 +42,10 @@ The server needs a Matrix account, ideally on the same network as the homeserver
 | --- | --- | --- |
 | `MATRIX_HOMESERVER` | | Homeserver URL. Default `http://matrix-synapse:8008` |
 | `MATRIX_USER_ID` | yes | e.g. `@me:example.com` |
-| `MATRIX_PASSWORD` | one of these | Logs into the Matrix account and reuses the device from the crypto store on subsequent starts |
+| `MATRIX_PASSWORD` | one of these | Logs into the Matrix account. Later starts reuse the saved session, or log in to the same device if the homeserver no longer accepts it |
 | `MATRIX_ACCESS_TOKEN` | one of these | Access token for a dedicated Matrix device, for example a [MAS compatibility token](https://element-hq.github.io/matrix-authentication-service/reference/cli/manage.html#manage-issue-compatibility-token) |
 | `MATRIX_RECOVERY_KEY` | | Recovery (SSSS) key. Verifies the device and imports the key backup so old messages decrypt |
-| `PICKLE_KEY` | yes | Protects Matrix crypto objects. Keep the same value to preserve the device |
+| `PICKLE_KEY` | yes | Protects Matrix crypto objects and the saved Matrix session. Keep the same value to preserve the device |
 | `DATABASE_ENCRYPTION` | | Set to `required` to make startup fail when `DATABASE_KEY` is missing |
 | `DATABASE_KEY` | for encrypted storage | Independent 32-byte random key encoded as 64 hex characters. Setting it enables SQLCipher |
 | `MCP_BEARER_TOKEN` | yes | Static client token, at least 32 characters |
@@ -64,6 +67,23 @@ docker run -d --name matrix-mcp -p 8080:8080 -v matrix-mcp-data:/data \
 ```
 
 Put it behind HTTPS. Keep the `/data` volume: it holds the device keys, the crypto store and the search index.
+
+### Health checks
+
+- `/healthz` returns 200 once the server is ready to answer. Until then it returns 503 with the reason, such as a rate-limited login or an unreachable homeserver.
+- `/livez` returns 200 while the process runs. Use it for container health checks that restart the service, as the Docker image does.
+
+**Monitor `/healthz`** from outside, for example with an uptime checker, and alert when it isn't 200 for 10 minutes. A server that can't log in keeps running on purpose, so `docker ps` and Swarm show its container as healthy. The reason is in the response and every failed attempt is logged as an error.
+
+When Matrix login or encryption setup fails, the server keeps running and tries again after 10 seconds, then waits longer each time, up to 5 minutes or the homeserver's `retry_after_ms`. If the homeserver has lost the keys of the server's device, for example because the device was removed, the server publishes the same keys again and verifies the device with `MATRIX_RECOVERY_KEY` if set.
+
+### One instance per data directory
+
+Two servers with the same Matrix device would publish clashing encryption keys, and some messages would then not decrypt. The server therefore locks `DATA_DIR/matrix-mcp.lock` before it opens anything else there. A second instance answers `/livez`, reports on `/healthz` that it is waiting, and takes over within a second after the first one ends. The lock ends with the process, also after a crash, so never delete the file.
+
+Deployments that start the new container before stopping the old one work: the new one passes its health check while it waits. MCP requests that reach it before it has taken over get a 503. When updating from a version without the lock, stop the old container first.
+
+Keep `/data` on a local volume. The lock works between containers on the same host, but don't rely on it, or on SQLite, on network storage shared between hosts.
 
 ### Homeservers with password login disabled
 

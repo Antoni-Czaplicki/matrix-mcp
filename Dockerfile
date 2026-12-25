@@ -42,5 +42,6 @@ USER mcp
 ENV DATA_DIR=/data LISTEN_ADDR=:8080
 VOLUME /data
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
+# /healthz also fails while the homeserver is down, and a restart would not help then.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD wget -qO- http://127.0.0.1:8080/livez || exit 1
 ENTRYPOINT ["/usr/local/bin/matrix-mcp"]
