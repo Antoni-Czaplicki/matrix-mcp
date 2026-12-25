@@ -29,6 +29,8 @@ type App struct {
 	store  *Store
 	rooms  *RoomCache
 
+	uploads uploads
+
 	toolNames []string // registered MCP tools, set at startup
 
 	ready      atomic.Bool
@@ -234,6 +236,7 @@ func (app *App) periodic(ctx context.Context) {
 }
 
 func (app *App) Close() {
+	app.uploads.clear()
 	_ = app.crypto.Close()
 }
 

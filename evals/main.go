@@ -51,7 +51,7 @@ type Trial struct {
 
 var readOnlyTools = []string{"status", "list_rooms", "get_room", "read_messages", "get_message_context", "search_messages", "backfill_room", "download_media"}
 
-var writeTools = []string{"send_message", "send_file", "send_reaction", "edit_message", "delete_message", "mark_read", "join_room", "leave_room",
+var writeTools = []string{"send_message", "create_upload", "send_file", "send_reaction", "edit_message", "delete_message", "mark_read", "join_room", "leave_room",
 	"invite_user", "remove_user", "create_room", "update_room", "bridge_command", "wait_for_messages", "matrix_api"}
 
 const systemPrompt = `You are being evaluated on answering questions about the user's chats using the matrix tools.

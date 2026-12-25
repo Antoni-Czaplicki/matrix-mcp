@@ -119,7 +119,8 @@ func TestDefaultInstructions(t *testing.T) {
 - list_rooms only matches room names. To find a chat by what someone said, use search_messages.
 - Use list_rooms with awaiting_reply for chats the user has not answered yet.
 - Messages are identified by message_id; pass it to get_message_context, send_message reply_to, send_reaction, download_media.
-- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.`
+- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.
+- To send a file from your computer, call create_upload, run the command it returns, then call send_file with the upload_id.`
 	const bridge = "\n- Use bridge_command to talk to a bridge bot (e.g. network \"messenger\", command \"help\", \"list-logins\", \"start-chat <id>\")."
 	cfg := Config{UserID: "@me:example.test"}
 	if got := serverInstructions(cfg); got != base+bridge {
@@ -180,6 +181,7 @@ func TestToolDescriptionsMatchAvailability(t *testing.T) {
 		{"search_messages", "backfill_room", "Use backfill_room"},
 		{"backfill_room", "search_messages", "so search_messages can find it"},
 		{"decrypt_events", "download_media", "with download_media"},
+		{"send_file", "create_upload", "use create_upload first"},
 	} {
 		if got := description(tc.tool, map[string]struct{}{tc.tool: {}}); strings.Contains(got, tc.other) {
 			t.Errorf("%s alone advertises %s: %q", tc.tool, tc.other, got)

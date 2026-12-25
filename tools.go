@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -157,13 +159,16 @@ type MarkReadIn struct {
 
 type SendFileIn struct {
 	Room       string `json:"room" jsonschema:"room ID, alias or unique part of the room name"`
-	URL        string `json:"url,omitempty" jsonschema:"http(s) URL to download the file from"`
-	Base64Data string `json:"base64_data,omitempty" jsonschema:"file contents as base64 (alternative to url)"`
+	UploadID   string `json:"upload_id,omitempty" jsonschema:"ID from create_upload, after the file was uploaded to its link"`
+	URL        string `json:"url,omitempty" jsonschema:"http(s) URL that the server can download the file from; addresses on your own computer or network usually don't work"`
+	Base64Data string `json:"base64_data,omitempty" jsonschema:"file contents as base64, only for very small files"`
 	Filename   string `json:"filename,omitempty" jsonschema:"file name shown to recipients"`
 	MimeType   string `json:"mime_type,omitempty" jsonschema:"MIME type; detected if empty"`
 	Caption    string `json:"caption,omitempty" jsonschema:"optional caption text"`
 	ReplyTo    string `json:"reply_to,omitempty" jsonschema:"message_id to reply to"`
 }
+
+type CreateUploadIn struct{}
 
 type DownloadIn struct {
 	Room    string         `json:"room" jsonschema:"room ID, alias or unique part of the room name"`
@@ -540,13 +545,33 @@ func registerTools(s *mcp.Server, app *App) {
 			return map[string]any{"marked_read_up_to": target}, nil
 		})
 
-	tool(s, app, &mcp.Tool{Name: "send_file", Description: "Send an image, video, audio or other file to a room, from a URL or base64 data. Encrypted automatically in encrypted rooms.", Annotations: writes("Send file", false)},
+	tool(s, app, &mcp.Tool{Name: "create_upload", Description: "Get a link for uploading one file from your computer or sandbox to this server, so that send_file can send it. Sends nothing by itself. Run the returned command with the file's path, then call send_file with the upload_id.", Annotations: &mcp.ToolAnnotations{Title: "Create upload link", DestructiveHint: ptr(false), OpenWorldHint: ptr(false)}},
+		func(ctx context.Context, in CreateUploadIn) (any, error) {
+			id, err := app.uploads.create()
+			if err != nil {
+				return nil, err
+			}
+			// The trailing slash makes curl add the file's own name.
+			link := app.cfg.PublicURL + "/upload/" + id + "/"
+			out := map[string]any{"upload_id": id, "expires_in_seconds": int(uploadLifetime.Seconds()), "max_bytes": maxUploadBytes}
+			if app.cfg.PublicURL == "" {
+				out["upload_path"] = link
+				out["note"] = "PUT the file to upload_path on the same address as this MCP server, replacing its /mcp path."
+				link = "https://ADDRESS_OF_THIS_SERVER" + link
+			} else {
+				out["upload_url"] = link
+			}
+			out["command"] = "curl -g -sS --fail-with-body -T '/path/to/file' '" + link + "'"
+			return out, nil
+		})
+
+	tool(s, app, &mcp.Tool{Name: "send_file", Description: "Send an image, video, audio or other file to a room, from " + app.cfg.whenAvailable("create_upload", "an upload_id, ") + "a URL or base64 data. " + app.cfg.whenAvailable("create_upload", "For a file on your computer, use create_upload first. ") + "Encrypted automatically in encrypted rooms.", Annotations: writes("Send file", false)},
 		func(ctx context.Context, in SendFileIn) (any, error) {
 			room, err := app.resolveSendRoom(ctx, in.Room)
 			if err != nil {
 				return nil, err
 			}
-			data, filename, mime, err := loadFile(ctx, in)
+			data, filename, mime, err := app.loadFile(ctx, in)
 			if err != nil {
 				return nil, err
 			}
@@ -563,6 +588,7 @@ func registerTools(s *mcp.Server, app *App) {
 			uploadMime := mime
 			if room.Encrypted {
 				file := attachment.NewEncryptedFile()
+				data = bytes.Clone(data) // an upload can be sent again
 				file.EncryptInPlace(data)
 				uploadMime = "application/octet-stream"
 				up, err := app.cli.UploadBytes(ctx, data, uploadMime)
@@ -582,6 +608,7 @@ func registerTools(s *mcp.Server, app *App) {
 			if err != nil {
 				return nil, err
 			}
+			app.uploads.markSent(in.UploadID)
 			return map[string]any{"message_id": resp.EventID, "filename": filename, "size": content.Info.Size}, nil
 		})
 
@@ -990,9 +1017,16 @@ func msgTypeFor(mime string) event.MessageType {
 	return event.MsgFile
 }
 
-func loadFile(ctx context.Context, in SendFileIn) (data []byte, filename, mime string, err error) {
+func (a *App) loadFile(ctx context.Context, in SendFileIn) (data []byte, filename, mime string, err error) {
 	filename, mime = in.Filename, in.MimeType
 	switch {
+	case in.UploadID != "":
+		var name, contentType string
+		data, name, contentType, err = a.uploads.get(in.UploadID)
+		if err != nil {
+			return nil, "", "", err
+		}
+		filename, mime = cmp.Or(filename, name), cmp.Or(mime, contentType)
 	case in.Base64Data != "":
 		data, err = base64.StdEncoding.DecodeString(strings.TrimSpace(in.Base64Data))
 		if err != nil {
@@ -1006,7 +1040,7 @@ func loadFile(ctx context.Context, in SendFileIn) (data []byte, filename, mime s
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, in.URL, nil)
 		resp, derr := (&http.Client{Timeout: 60 * time.Second}).Do(req)
 		if derr != nil {
-			return nil, "", "", derr
+			return nil, "", "", fmt.Errorf("the server can't download this URL%s: %w", a.cfg.whenAvailable("create_upload", "; for a file on your computer or network use create_upload"), derr)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {
@@ -1023,7 +1057,7 @@ func loadFile(ctx context.Context, in SendFileIn) (data []byte, filename, mime s
 			filename = path.Base(u.Path)
 		}
 	default:
-		return nil, "", "", errors.New("provide url or base64_data")
+		return nil, "", "", errors.New("provide " + a.cfg.whenAvailable("create_upload", "upload_id, ") + "url or base64_data")
 	}
 	if len(data) > maxUploadBytes {
 		return nil, "", "", fmt.Errorf("file larger than %d bytes", maxUploadBytes)

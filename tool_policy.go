@@ -75,6 +75,7 @@ func serverInstructions(cfg Config) string {
 	if slices.ContainsFunc([]string{"send_message", "send_reaction", "edit_message", "delete_message", "mark_read", "send_file", "join_room", "leave_room", "invite_user", "remove_user", "create_room", "update_room", "bridge_command", "matrix_api"}, cfg.toolAvailable) {
 		lines = append(lines, "- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.")
 	}
+	add("- To send a file from your computer, call create_upload, run the command it returns, then call send_file with the upload_id.", "create_upload", "send_file")
 	add("- Use bridge_command to talk to a bridge bot (e.g. network \"messenger\", command \"help\", \"list-logins\", \"start-chat <id>\").", "bridge_command")
 	return strings.Join(lines, "\n")
 }
