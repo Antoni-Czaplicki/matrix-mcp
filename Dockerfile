@@ -36,6 +36,8 @@ RUN go build -tags "goolm sqlite_fts5 libsqlite3" -trimpath \
     -ldflags "-s -w -linkmode external -extldflags -static" -o /out/matrix-mcp .
 
 FROM alpine:3.24
+# The MCP Registry checks that this matches the name in server.json.
+LABEL io.modelcontextprotocol.server.name="io.github.Antoni-Czaplicki/matrix-mcp"
 RUN apk add --no-cache ca-certificates tzdata && adduser -D -u 10001 mcp && mkdir /data && chown mcp:mcp /data
 COPY --from=binary /out/matrix-mcp /usr/local/bin/matrix-mcp
 USER mcp
