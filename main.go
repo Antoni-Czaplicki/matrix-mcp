@@ -17,7 +17,7 @@ import (
 	"maunium.net/go/mautrix/id"
 )
 
-const version = "0.1.0"
+const version = "1.1.0"
 
 type Config struct {
 	Homeserver            string
