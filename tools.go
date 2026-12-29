@@ -157,6 +157,12 @@ type MarkReadIn struct {
 	EventID string `json:"message_id,omitempty" jsonschema:"mark read up to this message (default: latest)"`
 }
 
+type TypingIn struct {
+	Room           string `json:"room" jsonschema:"room ID, alias or unique part of the room name"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"hide it after this long (default 60, max 120)"`
+	Stop           bool   `json:"stop,omitempty" jsonschema:"hide it now instead of showing it"`
+}
+
 type SendFileIn struct {
 	Room       string `json:"room" jsonschema:"room ID, alias or unique part of the room name"`
 	UploadID   string `json:"upload_id,omitempty" jsonschema:"ID from create_upload, after the file was uploaded to its link"`
@@ -466,6 +472,7 @@ func registerTools(s *mcp.Server, app *App) {
 			if err != nil {
 				return nil, err
 			}
+			app.hideTyping(ctx, room.ID)
 			return map[string]any{"message_id": resp.EventID, "room": room.Name, "network": room.Network}, nil
 		})
 
@@ -545,6 +552,29 @@ func registerTools(s *mcp.Server, app *App) {
 			return map[string]any{"marked_read_up_to": target}, nil
 		})
 
+	tool(s, app, &mcp.Tool{Name: "set_typing", Description: "Show that this account is typing in a room, for example while you write a reply. It ends after timeout_seconds." + app.cfg.whenAvailable("send_message", " Sending with send_message ends it too.") + app.cfg.whenAvailable("send_file", " Sending with send_file ends it too."), Annotations: writes("Set typing", false)},
+		func(ctx context.Context, in TypingIn) (any, error) {
+			room, err := app.resolveRoom(ctx, in.Room)
+			if err != nil {
+				return nil, err
+			}
+			timeout := time.Duration(clamp(in.TimeoutSeconds, 60, 120)) * time.Second
+			if in.Stop {
+				timeout = 0
+			} else {
+				// Stored first, so that a message sent meanwhile hides the indicator.
+				app.typing.Store(room.ID, time.Now().Add(timeout))
+			}
+			if _, err := app.cli.UserTyping(ctx, room.ID, !in.Stop, timeout); err != nil {
+				return nil, err
+			}
+			if in.Stop {
+				app.typing.Delete(room.ID)
+				return map[string]any{"typing": false}, nil
+			}
+			return map[string]any{"typing": true, "timeout_seconds": int(timeout.Seconds())}, nil
+		})
+
 	tool(s, app, &mcp.Tool{Name: "create_upload", Description: "Get a link for uploading one file from your computer or sandbox to this server, so that send_file can send it. Sends nothing by itself. Run the returned command with the file's path, then call send_file with the upload_id.", Annotations: &mcp.ToolAnnotations{Title: "Create upload link", DestructiveHint: ptr(false), OpenWorldHint: ptr(false)}},
 		func(ctx context.Context, in CreateUploadIn) (any, error) {
 			id, err := app.uploads.create()
@@ -609,6 +639,7 @@ func registerTools(s *mcp.Server, app *App) {
 				return nil, err
 			}
 			app.uploads.markSent(in.UploadID)
+			app.hideTyping(ctx, room.ID)
 			return map[string]any{"message_id": resp.EventID, "filename": filename, "size": content.Info.Size}, nil
 		})
 

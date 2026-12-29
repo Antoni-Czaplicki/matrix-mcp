@@ -30,6 +30,7 @@ type App struct {
 	rooms  *RoomCache
 
 	uploads uploads
+	typing  sync.Map // when the indicator that set_typing showed ends (time.Time), by id.RoomID
 
 	toolNames []string // registered MCP tools, set at startup
 
@@ -582,4 +583,18 @@ func (app *App) verifyLogin(ctx context.Context, user, password string) (bool, e
 		app.log.Warn().Err(err).Stringer("device_id", resp.DeviceID).Msg("could not log out the sign-in check session")
 	}
 	return resp.UserID == app.cli.UserID, nil
+}
+
+// hideTyping hides the typing indicator that set_typing showed in a room, because
+// homeservers keep it on after a message is sent. If that fails, it times out.
+func (app *App) hideTyping(ctx context.Context, roomID id.RoomID) {
+	until, shown := app.typing.LoadAndDelete(roomID)
+	if !shown || time.Now().After(until.(time.Time)) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := app.cli.UserTyping(ctx, roomID, false, 0); err != nil {
+		app.log.Warn().Err(err).Stringer("room_id", roomID).Msg("Failed to hide the typing indicator")
+	}
 }

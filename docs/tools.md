@@ -13,6 +13,7 @@
 | `send_message` | Markdown or plain text, with replies and threads |
 | `create_upload` | A link for uploading one file from the client's computer, for `send_file` |
 | `send_file`, `send_reaction`, `edit_message`, `delete_message`, `mark_read` | Messaging |
+| `set_typing` | Show or hide the typing indicator. It ends after 60 seconds by default, or when `send_message` or `send_file` sends to the room |
 | `download_media` | Decrypt and return attachments. Images come inline as a 768 px thumbnail by default (`variant: full` for the original); audio also inline |
 | `decrypt_events` | Decrypt raw events you already have, e.g. the originals of deleted messages from the homeserver database; `download_media` also takes such a raw `event` |
 | `join_room`, `leave_room`, `invite_user`, `remove_user`, `create_room`, `update_room` | Room management, including tags |

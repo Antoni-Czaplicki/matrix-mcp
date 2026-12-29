@@ -85,7 +85,7 @@ OAuth needs `PUBLIC_URL` and a server that logs in with `MATRIX_PASSWORD`. The c
 | Task | Tools |
 | --- | --- |
 | Find and read | `list_rooms`, `get_room`, `read_messages`, `search_messages`, `get_message_context`, `backfill_room`, `wait_for_messages` |
-| Write | `send_message`, `send_reaction`, `edit_message`, `delete_message`, `mark_read` |
+| Write | `send_message`, `send_reaction`, `edit_message`, `delete_message`, `mark_read`, `set_typing` |
 | Photos and files | `create_upload`, `send_file`, `download_media` |
 | Manage rooms | `join_room`, `leave_room`, `invite_user`, `remove_user`, `create_room`, `update_room` |
 | Status, bridges and raw access | `status`, `bridge_command`, `decrypt_events`, `matrix_api` |
