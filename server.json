@@ -3,7 +3,7 @@
   "name": "io.github.Antoni-Czaplicki/matrix-mcp",
   "title": "Matrix",
   "description": "Read, search and send Matrix chats, including encrypted rooms and bridged WhatsApp and Messenger.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "websiteUrl": "https://antoni-czaplicki.github.io/matrix-mcp/",
   "repository": {
     "url": "https://github.com/Antoni-Czaplicki/matrix-mcp",
