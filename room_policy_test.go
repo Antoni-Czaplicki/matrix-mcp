@@ -510,7 +510,7 @@ func TestRoomExclusionsMCP(t *testing.T) {
 	session, call := connectTestTools(ctx, t, app)
 
 	for _, ref := range []string{excludedRoom.String(), "#private:example.test", "Private chat"} {
-		for _, action := range []string{"get_room", "read_messages", "join_room", "leave_room", "backfill_room", "wait_for_messages"} {
+		for _, action := range []string{"get_room", "read_messages", "join_room", "leave_room", "backfill_room", "wait_for_messages", "set_typing"} {
 			call(action, map[string]any{"room": ref}, true)
 		}
 		call("send_message", map[string]any{"room": ref, "text": "never sent"}, true)

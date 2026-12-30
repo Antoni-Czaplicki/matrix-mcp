@@ -72,7 +72,7 @@ func serverInstructions(cfg Config) string {
 		lines = append(lines, "- Messages are identified by message_id; pass it to "+strings.Join(byID, ", ")+".")
 	}
 	// Every tool annotated with writes() acts on other people.
-	if slices.ContainsFunc([]string{"send_message", "send_reaction", "edit_message", "delete_message", "mark_read", "send_file", "join_room", "leave_room", "invite_user", "remove_user", "create_room", "update_room", "bridge_command", "matrix_api"}, cfg.toolAvailable) {
+	if slices.ContainsFunc([]string{"send_message", "send_reaction", "edit_message", "delete_message", "mark_read", "set_typing", "send_file", "join_room", "leave_room", "invite_user", "remove_user", "create_room", "update_room", "bridge_command", "matrix_api"}, cfg.toolAvailable) {
 		lines = append(lines, "- Messages you send are delivered to real people on the bridged networks. Only send when the user asked for it.")
 	}
 	add("- To send a file from your computer, call create_upload, run the command it returns, then call send_file with the upload_id.", "create_upload", "send_file")

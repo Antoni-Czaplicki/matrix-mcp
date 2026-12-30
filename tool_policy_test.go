@@ -182,6 +182,8 @@ func TestToolDescriptionsMatchAvailability(t *testing.T) {
 		{"backfill_room", "search_messages", "so search_messages can find it"},
 		{"decrypt_events", "download_media", "with download_media"},
 		{"send_file", "create_upload", "use create_upload first"},
+		{"set_typing", "send_message", "Sending with send_message"},
+		{"set_typing", "send_file", "Sending with send_file"},
 	} {
 		if got := description(tc.tool, map[string]struct{}{tc.tool: {}}); strings.Contains(got, tc.other) {
 			t.Errorf("%s alone advertises %s: %q", tc.tool, tc.other, got)
